@@ -248,6 +248,12 @@ CREATE TABLE IF NOT EXISTS promos(
     active INTEGER NOT NULL DEFAULT 1, ends INTEGER, created INTEGER);
 CREATE INDEX IF NOT EXISTS idx_logs_user ON logs(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_logs_at ON logs(at);
+CREATE TABLE IF NOT EXISTS broadcasts(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, panel_id TEXT, text TEXT, by_name TEXT, at INTEGER NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'sending',
+    deleted INTEGER NOT NULL DEFAULT 0, del_failed INTEGER NOT NULL DEFAULT 0, del_by INTEGER, del_at INTEGER);
+CREATE TABLE IF NOT EXISTS bc_msgs(
+    bc_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, msg_id INTEGER NOT NULL, PRIMARY KEY(bc_id, chat_id, msg_id));
 CREATE TABLE IF NOT EXISTS purchases(
     id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL UNIQUE, user_id INTEGER NOT NULL,
     game TEXT NOT NULL, pkg_code TEXT NOT NULL, days INTEGER NOT NULL,
@@ -363,7 +369,12 @@ def gen_code(prefix="GC", n=8):
 PERM_NAME = {
     "deposit": "Duyệt đơn nạp tiền", "feedback": "Duyệt feedback", "broadcast": "Thông báo toàn bot (broadcast)",
     "gift": "Tạo / xóa gifcode", "promo": "Tạo / sửa ưu đãi",
+    "txhistory": "Xem lịch sử giao dịch (nạp tiền + mua key)",
+    "bcdel": "Xóa tin nhắn thông báo đã gửi",
+    "mail": "Hòm thư góp ý (đọc & trả lời)",
+    "customers": "Quản lý khách (tìm / xem hồ sơ)",
 }
+# Luôn CHỈ admin chính (không cấp được): cộng / trừ tiền khách · khóa / mở khóa tài khoản · phân quyền · thông tin ngân hàng.
 BOT_PERMS = tuple(PERM_NAME)  # các quyền có tác dụng ở bot (các quyền còn lại của admin chính chỉ có ở panel)
 DEFAULT_PERMS = ("deposit", "feedback", "broadcast")
 SUBS = {}  # chat_id -> {"name": ..., "perms": set(...)}  (đồng bộ từ sunviw)
@@ -2570,8 +2581,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await bc_preview(ctx, chat, mid, st.get("photos") or [], text)
         return
 
-    if st["type"] == "sg_reply":  # admin chính soạn trả lời 1 góp ý -> xem trước -> xác nhận (chỉ gửi cho đúng khách đó)
-        if not is_main(uid):
+    if st["type"] == "sg_reply":  # admin (quyền mail) soạn trả lời 1 góp ý -> xem trước -> xác nhận (chỉ gửi cho đúng khách đó)
+        if not has_perm(uid, "mail"):
             return
         if not text:
             return await err("⚠️ Hãy gõ nội dung trả lời bằng chữ.")
@@ -2586,8 +2597,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await edit_or_send(ctx.bot, chat, mid, *scr)
         return
 
-    if st["type"] == "cm_find":  # admin chính tìm khách
-        if not is_main(uid):
+    if st["type"] == "cm_find":  # admin (quyền customers) tìm khách
+        if not has_perm(uid, "customers"):
             return
         found = cm_search(text)
         if not found:
@@ -2595,7 +2606,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("await", None)
         if len(found) == 1:
             await refresh_keys(found[0]["id"], timeout=4)
-            t, kb = cm_card(found[0]["id"])
+            t, kb = cm_card(found[0]["id"], is_main(uid))
         else:
             t, kb = cm_found_screen(found)
         await edit_or_send(ctx.bot, chat, mid, t, kb)
@@ -3140,6 +3151,9 @@ async def sync_once(app):
             if it.get("id") and it["id"] not in _bc_seen:
                 _bc_seen.add(it["id"])
                 bg(panel_broadcast(app, it))
+        for it in r.get("bcdel") or []:  # admin bấm "Xóa tin" ở panel
+            if it.get("id") and it["id"] not in _bcdel_busy:
+                bg(panel_delete(app, it))
         return True
 
 
@@ -3174,18 +3188,20 @@ def bc_text_kb():
     return K([[B("📤 Gửi chỉ ảnh (không kèm chữ)", callback_data="bc:np")], [B("❌ Hủy", callback_data="adm")]])
 
 
-async def bc_send(bot, chat_id, text, photos=None, kb=None):
+async def bc_send(bot, chat_id, text, photos=None, kb=None, acc=None):
     """Gửi 1 thông báo tới 1 chat -> danh sách Message đã gửi. photos = list file_id (str) hoặc bytes (tối đa FB_PHOTOS_MAX).
     · Không ảnh : 1 tin chữ + nút.
     · 1 ảnh     : ảnh kèm chú thích (chữ) + nút.
     · Nhiều ảnh : album, chữ nằm ở chú thích ảnh đầu (album Telegram không gắn được nút).
-    · Chữ dài hơn BC_CAP: ảnh gửi trước, chữ + nút thành tin riêng ngay sau."""
+    · Chữ dài hơn BC_CAP: ảnh gửi trước, chữ + nút thành tin riêng ngay sau.
+    acc (list, tùy chọn): mỗi tin gửi xong được thêm vào đây NGAY -> lỗi giữa chừng vẫn biết đã gửi những tin nào (để xóa lại được)."""
     msg = bc_message(text)
     photos = list(photos or [])[:FB_PHOTOS_MAX]
+    sent = acc if acc is not None else []
     if not photos:
-        return [await bot.send_message(chat_id, msg, reply_markup=kb)]
+        sent.append(await bot.send_message(chat_id, msg, reply_markup=kb))
+        return sent
     caption = msg if len(msg) <= BC_CAP else None
-    sent = []
     if len(photos) == 1:
         sent.append(await bot.send_photo(chat_id, photos[0], caption=caption, reply_markup=kb if caption else None))
     else:
@@ -3204,9 +3220,10 @@ def _retry_secs(e):
     return float(ra.total_seconds() if hasattr(ra, "total_seconds") else ra)
 
 
-async def do_broadcast(bot, text, progress=None, photos=None):
+async def do_broadcast(bot, text, progress=None, photos=None, bc_id=None):
     """Gửi lần lượt (≈20 tin/giây, tôn trọng giới hạn Telegram; mỗi ảnh tính là 1 tin nên thông báo nhiều ảnh gửi chậm lại tương ứng).
-    Khách đã chặn bot bị đánh dấu & bỏ qua lần sau. photos = list file_id ảnh đính kèm (tùy chọn). -> (đã gửi, lỗi, tổng)."""
+    Khách đã chặn bot bị đánh dấu & bỏ qua lần sau. photos = list file_id ảnh đính kèm (tùy chọn). -> (đã gửi, lỗi, tổng).
+    bc_id: id dòng trong bảng broadcasts -> mã tin của MỌI tin đã gửi được lưu (bảng bc_msgs) để sau này xóa lại; xong tự chốt trạng thái."""
     global _bc_lock
     if _bc_lock is None:
         _bc_lock = asyncio.Lock()
@@ -3216,40 +3233,51 @@ async def do_broadcast(bot, text, progress=None, photos=None):
         photos = list(photos or [])
         sent = failed = 0
         warned = False
-        for i, uid in enumerate(ids):
-            cost = 1  # số tin Telegram đã gửi cho khách này (để giãn nhịp)
-            for attempt in (1, 2, 3):
-                try:
-                    out = await bc_send(bot, uid, text, photos, kb)
-                    cost = max(1, len(out))
-                    sent += 1
-                except RetryAfter as e:
-                    if attempt < 3:
-                        await asyncio.sleep(_retry_secs(e) + 1)
-                        continue
-                    failed += 1
-                except Forbidden:
-                    failed += 1
-                    db.execute("UPDATE users SET blocked=1 WHERE id=?", (uid,))
-                except TelegramError as e:
-                    failed += 1
-                    if not warned:  # ghi log lần đầu để biết vì sao lỗi (vd ảnh hỏng) mà không spam log
-                        warned = True
-                        log.warning("Broadcast: gửi cho khách %s lỗi: %s", uid, e)
-                break
-            await asyncio.sleep(0.05 * cost)
-            if progress and (i + 1) % 40 == 0:
-                await progress(i + 1, len(ids))
+        buf = []  # (chat_id, message_id) chờ ghi DB (ghi theo lô cho nhẹ)
+        try:
+            for i, uid in enumerate(ids):
+                cost = 1  # số tin Telegram đã gửi cho khách này (để giãn nhịp)
+                acc = []  # các tin đã gửi cho khách này (kể cả lần thử lại / gửi dở)
+                for attempt in (1, 2, 3):
+                    try:
+                        out = await bc_send(bot, uid, text, photos, kb, acc)
+                        cost = max(1, len(out))
+                        sent += 1
+                    except RetryAfter as e:
+                        if attempt < 3:
+                            await asyncio.sleep(_retry_secs(e) + 1)
+                            continue
+                        failed += 1
+                    except Forbidden:
+                        failed += 1
+                        db.execute("UPDATE users SET blocked=1 WHERE id=?", (uid,))
+                    except TelegramError as e:
+                        failed += 1
+                        if not warned:  # ghi log lần đầu để biết vì sao lỗi (vd ảnh hỏng) mà không spam log
+                            warned = True
+                            log.warning("Broadcast: gửi cho khách %s lỗi: %s", uid, e)
+                    break
+                buf += [(uid, m.message_id) for m in acc]
+                await asyncio.sleep(0.05 * cost)
+                if bc_id and len(buf) >= 100:
+                    bc_store(bc_id, buf)
+                    buf = []
+                if progress and (i + 1) % 40 == 0:
+                    await progress(i + 1, len(ids))
+        finally:  # kể cả bị ngắt giữa chừng: vẫn lưu mã tin đã gửi + chốt trạng thái (để còn xóa được phần đã gửi)
+            if bc_id:
+                bc_store(bc_id, buf)
+                bc_finish(bc_id, sent, failed)
         return sent, failed, len(ids)
 
 
 async def report_broadcast(op, body):
     for _ in range(5):  # báo kết quả về sunviw (panel xem được lịch sử); lỗi mạng thì thử lại
         try:
-            await api.call(op, body)
-            return
+            return await api.call(op, body)
         except ApiDown:
             await asyncio.sleep(5)
+    return None
 
 
 async def panel_broadcast(app, it):
@@ -3261,7 +3289,10 @@ async def panel_broadcast(app, it):
         return
     if not r.get("ok"):
         return  # đã có người nhận / bị hủy
-    sent, failed, total = await do_broadcast(app.bot, str(r.get("text") or ""))
+    text = str(r.get("text") or "")
+    bid = bc_new(text, it.get("by") or "panel", it["id"])
+    sent, failed, total = await do_broadcast(app.bot, text, bc_id=bid)
+    await bc_report_msgs(it["id"], bc_pairs(bid))  # báo mã tin TRƯỚC bc_done -> panel hiện nút "Xóa tin"
     await report_broadcast("bc_done", {"id": it["id"], "sent": sent, "failed": failed})
     for aid in ADMIN_IDS[:1]:
         try:
@@ -3277,19 +3308,31 @@ async def run_bot_broadcast(bot, chat, mid, text, by_name, photos=None):
     async def progress(done, total):
         await edit_or_send(bot, chat, mid, f"📤 <b>Đang gửi...</b> {done}/{total}", None)
 
-    sent, failed, total = await do_broadcast(bot, text, progress, photos)
+    bid = bc_new(text, by_name)
+    sent, failed, total = await do_broadcast(bot, text, progress, photos, bc_id=bid)
+    rows = []
+    if has_perm(chat, "bcdel"):  # admin có quyền xóa: hiện luôn nút thu hồi thông báo vừa gửi
+        rows.append([B("🗑 Xóa thông báo này", callback_data=f"adm:bcv:{bid}")])
+    rows.append([B("🛠 Bảng admin", callback_data="adm")])
     await edit_or_send(
         bot, chat, mid,
         f"✅ <b>ĐÃ GỬI THÔNG BÁO</b>\n{LINE}\n👥 Tổng khách: <b>{total}</b>\n"
         + (f"🖼 Kèm ảnh: <b>{len(photos)}</b>\n" if photos else "")
         + f"📨 Gửi được: <b>{sent}</b>\n⚠️ Lỗi / đã chặn bot: <b>{failed}</b>",
-        K([[B("🛠 Bảng admin", callback_data="adm")]]),
+        K(rows),
     )
     log_text = text or "(chỉ có ảnh)"
     if photos:  # lịch sử ở panel sunviw chỉ lưu chữ -> ghi chú số ảnh (vẫn trong giới hạn BC_MAX của sunviw)
         suffix = f" [+{len(photos)} ảnh]"
         log_text = log_text[: BC_MAX - len(suffix)] + suffix
-    await report_broadcast("bc_log", {"text": log_text, "sent": sent, "failed": failed, "by": by_name})
+    pairs = bc_pairs(bid)
+    r = await report_broadcast(
+        "bc_log", {"text": log_text, "sent": sent, "failed": failed, "by": by_name, "msgs": [[c, m] for c, m in pairs[:BC_MSG_CHUNK]]}
+    )
+    pid = (r or {}).get("id") if isinstance(r, dict) else None
+    if pid:  # sunviw trả id -> nhớ để panel / bot đồng bộ trạng thái xóa; các lô mã tin còn lại báo tiếp
+        db.execute("UPDATE broadcasts SET panel_id=? WHERE id=?", (str(pid), bid))
+        await bc_report_msgs(str(pid), pairs, skip=BC_MSG_CHUNK)
 
 
 def bc_confirm(d):
@@ -3493,6 +3536,7 @@ async def expiry_loop(app):
 
 
 async def post_init(app):
+    db.execute("UPDATE broadcasts SET status='done' WHERE status IN ('sending','deleting')")  # bot tắt giữa chừng: phần đã gửi vẫn xóa được, xóa dở thì làm lại được
     if not api.ready:
         log.error("❌ %s — bot vẫn chạy nhưng KHÔNG bán được key.", api.why)
     else:
@@ -3558,7 +3602,7 @@ def admin_panel(uid):
         f"⏳ Chờ duyệt: <b>{n_ord}</b> đơn nạp · <b>{n_fb}</b> feedback\n"
         f"🔥 Ưu đãi đang chạy: <b>{len(active_promos())}</b>\n"
         f"🎁 Gifcode còn lượt: <b>{n_gift}</b>\n"
-        + (f"📮 Hòm thư: <b>{n_sg}</b> góp ý chưa đọc\n" if is_main(uid) else "")
+        + (f"📮 Hòm thư: <b>{n_sg}</b> góp ý chưa đọc\n" if "mail" in perms else "")
         + (f"⚠️ Đơn key đang chờ sunviw: <b>{n_pur}</b>\n" if n_pur and is_main(uid) else "")
         + f"{LINE}\n"
     )
@@ -3576,9 +3620,21 @@ def admin_panel(uid):
         row.append(B("⏳ Chờ Duyệt", callback_data="adm:pending"))
     row.append(B("🎮 Trạng Thái Game", callback_data="adm:stock"))
     rows.append(row)
-    if is_main(uid):  # Quản lý khách + Hòm thư góp ý: CHỈ admin chính thấy (admin phụ không có nút, bấm lén cũng bị chặn ở admin_route)
-        rows.append([B("👥 Quản Lý Khách", callback_data="adm:cm"), B(f"📮 Hòm Thư ({n_sg})" if n_sg else "📮 Hòm Thư", callback_data="adm:mail")])
-        rows.append([B("📜 Lịch Sử Giao Dịch", callback_data="adm:txh:a:1:0")])  # lịch sử nạp tiền + mua key của TOÀN BỘ khách
+    # Quản lý khách · Hòm thư · Lịch sử giao dịch · Xóa thông báo: hiện theo QUYỀN (admin chính có hết; bấm lén khi thiếu quyền vẫn bị chặn ở admin_route)
+    ops = []
+    if "customers" in perms:
+        ops.append(B("👥 Quản Lý Khách", callback_data="adm:cm"))
+    if "mail" in perms:
+        ops.append(B(f"📮 Hòm Thư ({n_sg})" if n_sg else "📮 Hòm Thư", callback_data="adm:mail"))
+    if ops:
+        rows.append(ops)
+    ops = []
+    if "txhistory" in perms:
+        ops.append(B("📜 Lịch Sử Giao Dịch", callback_data="adm:txh:a:1:0"))  # nạp tiền + mua key của TOÀN BỘ khách
+    if "bcdel" in perms:
+        ops.append(B("🗑 Xóa Thông Báo", callback_data="adm:bcl"))
+    if ops:
+        rows.append(ops)
     if "broadcast" in perms:
         rows.append([B("📢 Thông Báo Toàn Bot", callback_data="bc:go")])
     rows.append([B("📖 Lệnh Khác", callback_data="adm:help"), B("🏠 Trang chủ", callback_data="home")])
@@ -4185,7 +4241,7 @@ async def mail_route(q, ctx, data, uid):
     await show(q, ctx, *scr)
 
 
-# ============================== QUẢN LÝ KHÁCH (CHỈ ADMIN CHÍNH) ==============================
+# ============================== QUẢN LÝ KHÁCH (quyền customers · cộng/trừ tiền + khóa: CHỈ ADMIN CHÍNH) ==============================
 # Tìm khách theo ID / @username / tên · xem số dư, key còn hạn, giao dịch gần đây · cộng / trừ tiền (có bước xác nhận,
 # ghi vào lịch sử số dư của khách + báo cho khách) · khóa / mở khóa tài khoản (khách bị khóa không dùng được bot, không nhận nhắc hết hạn).
 CM_KINDS = {
@@ -4292,8 +4348,9 @@ def _left_txt(it):
     return "chưa kích hoạt" if it["act"] is False else f"{it['days']} ngày (tính từ lần dùng đầu)"
 
 
-def cm_card(tid):
-    """Hồ sơ 1 khách (None nếu không có). Key còn hạn đọc từ cache — gọi refresh_keys trước để có hạn mới nhất."""
+def cm_card(tid, edit=False):
+    """Hồ sơ 1 khách (None nếu không có). Key còn hạn đọc từ cache — gọi refresh_keys trước để có hạn mới nhất.
+    edit=True (chỉ admin chính) mới có nút cộng / trừ tiền + khóa tài khoản; admin phụ có quyền customers chỉ xem."""
     u = reload_user(tid)
     if not u:
         return None
@@ -4319,24 +4376,24 @@ def cm_card(tid):
     )
     url = f"https://t.me/{u['username']}" if u["username"] else f"tg://user?id={tid}"
     row2 = []
-    if not is_admin(tid):  # không khóa admin
+    if edit and not is_admin(tid):  # không khóa admin
         row2.append(B("✅ Mở khóa" if u["banned"] else "🚫 Khóa tài khoản", callback_data=f"adm:cmb:{tid}"))
     row2.append(B("💬 Mở chat", url=url))
-    kb = K(
-        [
-            [B("➕ Cộng tiền", callback_data=f"adm:cma:{tid}"), B("➖ Trừ tiền", callback_data=f"adm:cms:{tid}")],
-            row2,
-            [B("⬅️ Quản lý khách", callback_data="adm:cm")],
-        ]
-    )
-    return text, kb
+    rows = []
+    if edit:
+        rows.append([B("➕ Cộng tiền", callback_data=f"adm:cma:{tid}"), B("➖ Trừ tiền", callback_data=f"adm:cms:{tid}")])
+    rows += [row2, [B("⬅️ Quản lý khách", callback_data="adm:cm")]]
+    return text, K(rows)
 
 
 async def cm_route(q, ctx, data, uid):
     """adm:cm · adm:cml:<t|n|b>:<trang> · adm:cmf (tìm) · adm:cmv:<id> (hồ sơ) · adm:cma|cms:<id> (nhập số tiền cộng | trừ)
-    · adm:cmy:<mã> (xác nhận) · adm:cmb:<id> (khóa / mở khóa). Quyền (chỉ admin chính) đã kiểm tra ở admin_route."""
+    · adm:cmy:<mã> (xác nhận) · adm:cmb:<id> (khóa / mở khóa). Quyền customers đã kiểm tra ở admin_route;
+    cộng / trừ tiền + khóa tài khoản (cma · cms · cmy · cmb) CHỈ admin chính."""
     p = data.split(":")
     cmd = p[1]
+    if cmd in ("cma", "cms", "cmy", "cmb") and not is_main(uid):
+        return "⛔ Cộng / trừ tiền và khóa tài khoản chỉ dành cho admin chính."
     if cmd == "cm":
         await show(q, ctx, *cm_home_screen())
         return
@@ -4363,7 +4420,7 @@ async def cm_route(q, ctx, data, uid):
             if ok:
                 add_log(c, tid, "adj", "Admin cộng tiền" if delta > 0 else "Admin trừ tiền", str(uid), delta)
         if not ok:
-            scr = cm_card(tid)
+            scr = cm_card(tid, True)
             await show(q, ctx, *(scr or cm_home_screen()))
             return "⚠️ Không thực hiện được (số dư khách đã thay đổi hoặc không còn khách này)."
         tu = reload_user(tid)
@@ -4377,12 +4434,12 @@ async def cm_route(q, ctx, data, uid):
             )
         except TelegramError:
             pass  # khách đã chặn bot -> không nhắn được, tiền vẫn đã điều chỉnh
-        await show(q, ctx, *cm_card(tid))
+        await show(q, ctx, *cm_card(tid, True))
         return f"~✅ Đã {'cộng' if delta > 0 else 'trừ'} {money(abs(delta))}."
     tid = int(p[2]) if len(p) > 2 and re.fullmatch(r"-?\d+", p[2]) else 0
     if cmd == "cmv":
         await refresh_keys(tid, timeout=4)
-        scr = cm_card(tid)
+        scr = cm_card(tid, is_main(uid))
         if not scr:
             await show(q, ctx, *cm_home_screen())
             return "Không tìm thấy khách này."
@@ -4401,11 +4458,227 @@ async def cm_route(q, ctx, data, uid):
             return "⛔ Không thể khóa tài khoản admin."
         new = 0 if t["banned"] else 1
         db.execute("UPDATE users SET banned=? WHERE id=?", (new, tid))
-        await show(q, ctx, *cm_card(tid))
+        await show(q, ctx, *cm_card(tid, True))
         return "~🚫 Đã khóa tài khoản này." if new else "~✅ Đã mở khóa tài khoản này."
 
 
-# ============================== LỊCH SỬ GIAO DỊCH TOÀN BOT (CHỈ ADMIN CHÍNH) ==============================
+# ============================== XÓA TIN NHẮN THÔNG BÁO ĐÃ GỬI (quyền bcdel) ==============================
+# Mỗi thông báo gửi đi, bot lưu (chat_id, message_id) của TỪNG tin vào bảng bc_msgs (+ báo lên sunviw để panel hiện nút "Xóa tin").
+# Xóa được từ 2 nơi, cùng 1 kết quả (deleteMessage từng tin ở mọi khung chat khách):
+#   · Trong bot : /admin → 🗑 Xóa Thông Báo (hoặc nút 🗑 hiện ngay dưới kết quả gửi) → xác nhận.
+#   · Ở panel   : bấm "Xóa tin" -> sunviw đặt lệnh -> bot thấy trong catalog.bcdel -> bc_delclaim -> xóa -> bc_deldone.
+BC_LIST = 6  # số thông báo hiện ở màn Xóa Thông Báo
+BC_KEEP_LOCAL = 15  # bot nhớ mã tin của N thông báo gần nhất (cũ hơn bị dọn cho DB khỏi phình; panel vẫn xóa được nếu sunviw còn giữ mã tin)
+BC_MSG_CHUNK = 4000  # số cặp (chat_id, message_id) báo lên sunviw mỗi lần (sunviw nhận tối đa 5000)
+BC_MSG_MAX = 30000  # sunviw chỉ lưu tối đa chừng này tin / thông báo (bot vẫn lưu đủ ở DB của mình)
+BC_DEL_GAP = 0.05  # giây nghỉ giữa 2 lần xóa (≈20 tin/giây, tôn trọng giới hạn Telegram)
+BC_STATUS = {"sending": "📤 đang gửi", "done": "✅ đã gửi", "deleting": "⏳ đang xóa", "deleted": "🚫 đã xóa"}
+_bcdel_lock = None
+_bcdel_busy = set()  # id thông báo (panel) đang được bot xóa
+
+
+def bc_new(text, by_name, panel_id=None):
+    """Mở 1 dòng nhật ký thông báo (trạng thái 'sending') -> id."""
+    return db.execute(
+        "INSERT INTO broadcasts(panel_id,text,by_name,at,status) VALUES(?,?,?,?,'sending')",
+        (panel_id, (text or "(chỉ có ảnh)")[:500], str(by_name or "")[:40], int(time.time())),
+    ).lastrowid
+
+
+def bc_store(bid, pairs):
+    if bid and pairs:
+        with tx() as c:
+            c.executemany("INSERT OR IGNORE INTO bc_msgs(bc_id,chat_id,msg_id) VALUES(?,?,?)", [(bid, c_, m) for c_, m in pairs])
+
+
+def bc_pairs(bid):
+    return [(r[0], r[1]) for r in db.execute("SELECT chat_id,msg_id FROM bc_msgs WHERE bc_id=? ORDER BY chat_id, msg_id", (bid,))]
+
+
+def bc_finish(bid, sent, failed):
+    """Chốt thông báo (kể cả gửi dở) + dọn bớt thông báo cũ."""
+    db.execute("UPDATE broadcasts SET sent=?, failed=?, status='done' WHERE id=? AND status='sending'", (sent, failed, bid))
+    old = [r[0] for r in db.execute("SELECT id FROM broadcasts WHERE status IN ('done','deleted') ORDER BY id DESC LIMIT -1 OFFSET ?", (BC_KEEP_LOCAL,))]
+    if old:
+        with tx() as c:
+            for i in old:
+                c.execute("DELETE FROM bc_msgs WHERE bc_id=?", (i,))
+                c.execute("DELETE FROM broadcasts WHERE id=?", (i,))
+
+
+def bc_mark_deleted(bid, deleted, failed, by=None):
+    db.execute(
+        "UPDATE broadcasts SET status='deleted', deleted=?, del_failed=?, del_by=COALESCE(?,del_by), del_at=? WHERE id=?",
+        (deleted, failed, by, int(time.time()), bid),
+    )
+    db.execute("DELETE FROM bc_msgs WHERE bc_id=?", (bid,))  # đã xóa xong -> giải phóng chỗ
+
+
+async def bc_report_msgs(panel_id, pairs, skip=0):
+    """Báo mã tin lên sunviw theo lô (op bc_msgs) để panel hiện nút 'Xóa tin'. skip = số cặp đầu đã gửi kèm lệnh khác."""
+    pairs = pairs[skip:BC_MSG_MAX]
+    for i in range(0, len(pairs), BC_MSG_CHUNK):
+        await report_broadcast("bc_msgs", {"id": panel_id, "msgs": [[c, m] for c, m in pairs[i : i + BC_MSG_CHUNK]]})
+
+
+async def bc_delete_msgs(bot, pairs, progress=None):
+    """Xóa lần lượt các tin (chat_id, message_id) -> (đã xóa, lỗi). Tin đã biến mất sẵn (khách tự xóa) tính là đã xóa."""
+    deleted = failed = 0
+    for i, (chat, mid) in enumerate(pairs):
+        for attempt in (1, 2, 3):
+            try:
+                await bot.delete_message(chat, mid)
+                deleted += 1
+            except RetryAfter as e:
+                if attempt < 3:
+                    await asyncio.sleep(_retry_secs(e) + 1)
+                    continue
+                failed += 1
+            except BadRequest as e:
+                if "not found" in str(e).lower():
+                    deleted += 1  # tin đã không còn -> mục tiêu đã đạt
+                else:
+                    failed += 1  # vd quá cũ không xóa được
+            except TelegramError:
+                failed += 1  # vd khách đã chặn bot
+            break
+        await asyncio.sleep(BC_DEL_GAP)
+        if progress and (i + 1) % 50 == 0:
+            await progress(i + 1, len(pairs))
+    return deleted, failed
+
+
+async def panel_delete(app, it):
+    """Lệnh XÓA từ panel sunviw: nhận việc (claim 1 lần) -> xóa -> báo kết quả. Dùng mã tin sunviw giữ + mã tin bot tự lưu."""
+    global _bcdel_lock
+    bid = it["id"]
+    if bid in _bcdel_busy:
+        return
+    _bcdel_busy.add(bid)
+    try:
+        try:
+            r = await api.call("bc_delclaim", {"id": bid})
+        except ApiDown:
+            return  # lần đồng bộ sau thử lại
+        if not r.get("ok"):
+            return  # đã có người nhận / bị hủy
+        pairs = set()
+        for x in r.get("msgs") or []:
+            try:
+                pairs.add((int(x[0]), int(x[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        loc = db.execute("SELECT id FROM broadcasts WHERE panel_id=?", (bid,)).fetchone()
+        if loc:
+            db.execute("UPDATE broadcasts SET status='deleting', del_at=? WHERE id=?", (int(time.time()), loc["id"]))
+            pairs |= set(bc_pairs(loc["id"]))
+        if _bcdel_lock is None:
+            _bcdel_lock = asyncio.Lock()
+        async with _bcdel_lock:
+            deleted, failed = await bc_delete_msgs(app.bot, sorted(pairs))
+        if loc:
+            bc_mark_deleted(loc["id"], deleted, failed)
+        await report_broadcast("bc_deldone", {"id": bid, "deleted": deleted, "failed": failed})
+        for aid in ADMIN_IDS[:1]:
+            try:
+                await app.bot.send_message(aid, f"🗑 Đã xóa thông báo theo lệnh từ panel: <b>{deleted}</b> tin (lỗi {failed}).")
+            except TelegramError:
+                pass
+    finally:
+        _bcdel_busy.discard(bid)
+
+
+def bc_list_screen():
+    rows = db.execute(
+        "SELECT b.*, (SELECT COUNT(*) FROM bc_msgs m WHERE m.bc_id=b.id) nm FROM broadcasts b ORDER BY b.id DESC LIMIT ?", (BC_LIST,)
+    ).fetchall()
+    out, btns = [], []
+    for b in rows:
+        tail = f"🗑 đã xóa <b>{b['deleted']}</b> tin" + (f" · ⚠️ lỗi {b['del_failed']}" if b["del_failed"] else "") if b["status"] == "deleted" else f"💬 <b>{b['nm']}</b> tin"
+        out.append(
+            f"{BC_STATUS.get(b['status'], b['status'])} <code>#{b['id']}</code> · {fmt_time(b['at'])} · {esc(b['by_name'] or '?')}\n"
+            f"      {mail_snip(b['text'], 50)}\n      📨 {b['sent']} khách · {tail}"
+        )
+        if b["status"] == "done" and b["nm"]:
+            btns.append(B(f"🗑 Xóa #{b['id']}", callback_data=f"adm:bcv:{b['id']}"))
+    body = "\n".join(out) if out else "<i>Chưa có thông báo nào được gửi từ bot (thông báo gửi trước khi cập nhật không có mã tin để xóa).</i>"
+    text = (
+        f"🗑 <b>XÓA THÔNG BÁO ĐÃ GỬI</b>\n{LINE}\n{body}\n{LINE}\n"
+        f"<i>Hiện {BC_LIST} thông báo gần nhất. Xóa = bot thu hồi tin khỏi chat của từng khách, không hoàn tác được.</i>"
+    )
+    kb = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    kb.append([B("⬅️ Bảng admin", callback_data="adm")])
+    return text, K(kb)
+
+
+def bc_confirm_del_screen(bid):
+    b = db.execute("SELECT * FROM broadcasts WHERE id=?", (bid,)).fetchone()
+    if not b:
+        return None
+    nm = db.execute("SELECT COUNT(*) FROM bc_msgs WHERE bc_id=?", (bid,)).fetchone()[0]
+    if b["status"] != "done" or not nm:
+        return None
+    text = (
+        f"🗑 <b>XÓA THÔNG BÁO #{bid}</b>\n{LINE}\n"
+        f"🕒 {fmt_time(b['at'])} · {esc(b['by_name'] or '?')}\n{mail_snip(b['text'], 120)}\n{LINE}\n"
+        f"Bot sẽ xóa <b>{nm}</b> tin nhắn này khỏi chat của khách (đã gửi tới <b>{b['sent']}</b> khách).\n"
+        f"⚠️ <b>Không hoàn tác được.</b> Xác nhận?"
+    )
+    return text, K([[B("✅ Xóa hết", callback_data=f"adm:bcd:{bid}")], [B("⬅️ Quay lại", callback_data="adm:bcl")]])
+
+
+async def run_bot_delete(bot, chat, mid, bid, uid):
+    """Xóa 1 thông báo do admin bấm trong bot (nền) -> báo tiến độ -> báo sunviw (nếu thông báo có trên panel)."""
+    global _bcdel_lock
+    pairs = bc_pairs(bid)
+
+    async def progress(done, total):
+        await edit_or_send(bot, chat, mid, f"🗑 <b>Đang xóa...</b> {done}/{total}", None)
+
+    if _bcdel_lock is None:
+        _bcdel_lock = asyncio.Lock()
+    try:
+        async with _bcdel_lock:
+            deleted, failed = await bc_delete_msgs(bot, pairs, progress)
+    except BaseException:
+        db.execute("UPDATE broadcasts SET status='done' WHERE id=? AND status='deleting'", (bid,))  # bị ngắt -> cho phép bấm xóa lại
+        raise
+    bc_mark_deleted(bid, deleted, failed, uid)
+    await edit_or_send(
+        bot, chat, mid,
+        f"✅ <b>ĐÃ XÓA THÔNG BÁO #{bid}</b>\n{LINE}\n🗑 Đã xóa: <b>{deleted}</b> tin\n⚠️ Không xóa được: <b>{failed}</b>"
+        + ("\n<i>(khách đã chặn bot hoặc tin quá cũ Telegram không cho xóa)</i>" if failed else ""),
+        K([[B("🗑 Xóa thông báo khác", callback_data="adm:bcl")], [B("🛠 Bảng admin", callback_data="adm")]]),
+    )
+    b = db.execute("SELECT panel_id FROM broadcasts WHERE id=?", (bid,)).fetchone()
+    if b and b["panel_id"]:  # panel đang hiện thông báo này -> đổi sang "Đã xóa"
+        await report_broadcast("bc_deldone", {"id": b["panel_id"], "deleted": deleted, "failed": failed, "by": f"bot · {uid}"})
+
+
+async def bcdel_route(q, ctx, data, uid):
+    """adm:bcl (danh sách) · adm:bcv:<id> (xác nhận) · adm:bcd:<id> (xóa). Quyền bcdel đã kiểm tra ở admin_route."""
+    p = data.split(":")
+    if p[1] == "bcl":
+        await show(q, ctx, *bc_list_screen())
+        return
+    bid = int(p[2]) if len(p) > 2 and p[2].isdigit() else 0
+    if p[1] == "bcv":
+        scr = bc_confirm_del_screen(bid)
+        if not scr:
+            await show(q, ctx, *bc_list_screen())
+            return "Thông báo này không còn xóa được (đã xóa, đang xóa hoặc không có mã tin)."
+        await show(q, ctx, *scr)
+        return
+    if p[1] == "bcd":
+        n = db.execute("UPDATE broadcasts SET status='deleting', del_by=?, del_at=? WHERE id=? AND status='done'", (uid, int(time.time()), bid)).rowcount
+        if not n:
+            await show(q, ctx, *bc_list_screen())
+            return "Thông báo này đang được xóa hoặc đã xóa rồi."
+        await show(q, ctx, f"🗑 <b>Đang xóa thông báo #{bid}...</b>\n{LINE}\nBạn có thể làm việc khác, bot sẽ báo khi xong.")
+        bg(run_bot_delete(ctx.bot, q.message.chat_id, q.message.message_id, bid, uid))
+
+
+# ============================== LỊCH SỬ GIAO DỊCH TOÀN BOT (quyền txhistory) ==============================
 # Hiện lịch sử NẠP TIỀN + MUA KEY của TẤT CẢ khách (đọc từ bảng logs), mới nhất lên đầu. Lọc theo loại / khoảng thời gian, phân trang.
 # Callback: adm:txh:<loại a|d|k>:<ngày 1|7|30|0>:<trang>   (1 = hôm nay · 0 = toàn bộ thời gian)
 TH_PER_PAGE = 8
@@ -4493,7 +4766,7 @@ def th_screen(flt="a", rng=1, page=0):
 
 
 async def th_route(q, ctx, data, uid):
-    """adm:txh:<loại>:<ngày>:<trang>. Quyền (chỉ admin chính) đã kiểm tra ở admin_route."""
+    """adm:txh:<loại>:<ngày>:<trang>. Quyền txhistory đã kiểm tra ở admin_route."""
     p = data.split(":")
     flt = p[2] if len(p) > 2 else "a"
     rng = int(p[3]) if len(p) > 3 and p[3].isdigit() else 1
@@ -4520,14 +4793,22 @@ async def admin_route(q, ctx, data, uid):
     if data == "adm:help":
         await show(q, ctx, admin_help(uid), back)
         return
-    if data.startswith(("adm:mail", "adm:mv:", "adm:md:", "adm:mra", "adm:mr:", "adm:mrs:", "adm:cm", "adm:txh")):  # hòm thư góp ý + quản lý khách + lịch sử giao dịch: CHỈ admin chính
-        if not is_main(uid):
-            return "⛔ Mục này chỉ dành cho admin chính."
-        if data.startswith("adm:txh"):
-            return await th_route(q, ctx, data, uid)
-        if data.startswith("adm:cm"):
-            return await cm_route(q, ctx, data, uid)
+    if data.startswith(("adm:mail", "adm:mv:", "adm:md:", "adm:mra", "adm:mr:", "adm:mrs:")):  # hòm thư góp ý: quyền "mail"
+        if not has_perm(uid, "mail"):
+            return "⛔ Bạn chưa được cấp quyền Hòm thư góp ý."
         return await mail_route(q, ctx, data, uid)
+    if data.startswith("adm:cm"):  # quản lý khách: quyền "customers" (cộng / trừ tiền + khóa vẫn chỉ admin chính, chặn trong cm_route)
+        if not has_perm(uid, "customers"):
+            return "⛔ Bạn chưa được cấp quyền Quản lý khách."
+        return await cm_route(q, ctx, data, uid)
+    if data.startswith("adm:txh"):  # lịch sử giao dịch toàn bot: quyền "txhistory"
+        if not has_perm(uid, "txhistory"):
+            return "⛔ Bạn chưa được cấp quyền xem lịch sử giao dịch."
+        return await th_route(q, ctx, data, uid)
+    if data.startswith(("adm:bcl", "adm:bcv:", "adm:bcd:")):  # xóa tin nhắn thông báo đã gửi: quyền "bcdel"
+        if not has_perm(uid, "bcdel"):
+            return "⛔ Bạn chưa được cấp quyền xóa tin nhắn thông báo."
+        return await bcdel_route(q, ctx, data, uid)
     if data.startswith("aw:"):  # wizard: quyền kiểm tra theo loại (promo / gift) trong wiz_route
         return await wiz_route(q, ctx, data, uid)
     if data in ("adm:promos",) or data.startswith(("adm:pt:", "adm:pd:")):
@@ -4598,8 +4879,16 @@ def admin_help(uid):
         out.append("<code>/promo</code>  xem danh sách ưu đãi")
     if perms & {"deposit", "feedback"}:
         out.append("<code>/pending</code>  xem đơn nạp &amp; feedback đang chờ duyệt")
-    if is_main(uid):
-        out.append("👥 <b>Quản lý khách</b> · 📮 <b>Hòm thư góp ý</b> (đọc &amp; ✉️ trả lời riêng từng khách) · 📜 <b>Lịch sử giao dịch</b> (nạp tiền + mua key của toàn bộ khách): <code>/admin</code> → nút tương ứng (chỉ admin chính thấy)")
+    extra = [
+        (p, t) for p, t in (
+            ("customers", "👥 <b>Quản lý khách</b> (tìm · xem hồ sơ" + (" · cộng / trừ tiền · khóa" if is_main(uid) else "") + ")"),
+            ("mail", "📮 <b>Hòm thư góp ý</b> (đọc &amp; ✉️ trả lời riêng từng khách)"),
+            ("txhistory", "📜 <b>Lịch sử giao dịch</b> (nạp tiền + mua key của toàn bộ khách)"),
+            ("bcdel", "🗑 <b>Xóa thông báo</b> đã gửi khỏi chat của mọi khách"),
+        ) if p in perms
+    ]
+    if extra:
+        out.append("\n".join(t for _, t in extra) + "\n<i>Mở bằng <code>/admin</code> → nút tương ứng.</i>")
     if "broadcast" in perms:
         out.append(
             "<code>/broadcast Nội dung</code>  gửi thông báo tới TẤT CẢ khách (có xem trước + xác nhận)\n"
