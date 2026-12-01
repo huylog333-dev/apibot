@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-KEY SHOP BOT - Telegram bot bán key / nạp tiền / gifcode / feedback / góp ý (hòm thư admin) / CSKH
+KEY SHOP BOT - Telegram bot bán key / nạp tiền / gifcode / feedback / góp ý (hòm thư admin) / CSKH / share tool
 Chạy:  pip install -r requirements.txt  ->  python bot.py
 Cấu hình trong file config.env (+ tab "Bot Tele" ở panel sunviw: giá, link game, CSKH, box, admin... — panel được ưu tiên)
 
@@ -115,6 +115,10 @@ SG_MAX = 1000  # độ dài tối đa 1 góp ý (gửi riêng cho admin, vào h�
 SG_COOLDOWN = 30  # giây tối thiểu giữa 2 lần gửi góp ý của cùng 1 khách
 SG_PER_DAY = 10  # số góp ý tối đa / khách / 24 giờ
 MAIL_PER_PAGE = 5  # số góp ý mỗi trang trong hòm thư admin
+TOOL_NAME_MAX = 40  # độ dài tối đa tên 1 tool trong Share Tool
+TOOLS_PER_PAGE = 8  # số tool mỗi trang (khách xem)
+TOOLS_ADM_PER_PAGE = 6  # số tool mỗi trang (admin quản lý)
+TOOL_DL_PER_PAGE = 8  # số khách mỗi trang trong danh sách "ai đã tải"
 SG_REPLY_MAX = 1000  # độ dài tối đa 1 tin admin trả lời góp ý (gửi riêng cho đúng khách đã góp ý)
 _exp_h = os.getenv("EXPIRY_REMIND_HOURS", "24").strip()
 EXPIRY_REMIND = (int(_exp_h) if re.fullmatch(r"\d+", _exp_h) else 24) * 3600  # nhắc khách khi key còn dưới N giờ (0 = tắt nhắc)
@@ -268,6 +272,12 @@ CREATE TABLE IF NOT EXISTS order_msgs(
 CREATE TABLE IF NOT EXISTS bank_tx(
     tx_id TEXT PRIMARY KEY, order_id INTEGER, amount INTEGER NOT NULL DEFAULT 0,
     descr TEXT, status TEXT NOT NULL, at INTEGER);
+CREATE TABLE IF NOT EXISTS share_tools(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, file_id TEXT NOT NULL, file_unique_id TEXT,
+    file_name TEXT, file_size INTEGER NOT NULL DEFAULT 0, mime TEXT, added_by INTEGER, created INTEGER, updated INTEGER);
+CREATE TABLE IF NOT EXISTS share_tool_dl(
+    tool_id INTEGER NOT NULL, user_id INTEGER NOT NULL, cnt INTEGER NOT NULL DEFAULT 1,
+    first_at INTEGER, last_at INTEGER, PRIMARY KEY(tool_id, user_id));
 """
 )
 
@@ -305,6 +315,7 @@ _ensure_cols(
         "offt": "TEXT",  # tên các bàn đang OFF server (chỉ admin xem)
     },
 )
+_ensure_cols("share_tools", {"boxed": "INTEGER NOT NULL DEFAULT 0"})  # thời điểm đã thông báo tool lên box (0 = chưa) — chống đăng trùng
 _ensure_cols("feedback", {"game": "TEXT"})  # game khách chọn khi gửi feedback
 _ensure_cols("feedback", {"photos": "TEXT", "album": "TEXT"})  # photos = JSON list file_id (nhiều ảnh); album = JSON list message_id album ở chat khách (để xóa)
 _ensure_cols("users", {"blocked": "INTEGER NOT NULL DEFAULT 0"})  # khách đã chặn bot -> broadcast bỏ qua
@@ -325,6 +336,15 @@ def money(n):
 
 def fmt_time(ts):
     return datetime.fromtimestamp(ts, VN).strftime("%H:%M %d/%m")
+
+
+def fmt_size(n):
+    """1536 -> '1.5 KB'."""
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{int(n)} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
 
 
 DAY_LABEL = {1: "1 Ngày", 3: "3 Ngày", 7: "1 Tuần", 30: "1 Tháng", 60: "2 Tháng", 90: "3 Tháng"}
@@ -867,6 +887,8 @@ def home_screen(u):
     ]
     if key_view(u["id"]):  # 0/6 game còn key (chưa mua / hết hạn hết) -> nút tự ẩn
         rows.append([B("🔑 Game Đã Mua Key", callback_data="mk")])
+    if tools_count():  # admin chưa đăng tool nào -> nút tự ẩn
+        rows.append([B("🧰 Share Tool", callback_data="tls")])
     url = cskh_url()
     rows.append([B("🎧 CSKH", url=url) if url else B("🎧 CSKH", callback_data="cskh_none"), B("📮 Góp Ý", callback_data="sg")])
     if adm:
@@ -1121,6 +1143,23 @@ def build_prompts():
                 f"📸 Muốn thêm ảnh thì cứ gửi tiếp.\n"
                 f"✍️ Xong thì gõ <b>nội dung feedback</b> rồi gửi vào đây (tối đa {FB_MAX} ký tự)."
             ),
+            "tool_file": (
+                f"📤 <b>THÊM SHARE TOOL</b>\n{LINE}\n"
+                f"📎 Gửi <b>file tool</b> vào đây (định dạng nào cũng được: .zip .rar .py .exe .apk ...).\n"
+                f"Gửi dạng <b>File / Document</b> (với ảnh: chọn <b>gửi dạng File</b>).\n\n"
+                f"<i>Bước tiếp theo bạn sẽ đặt <b>tên</b> cho tool.</i>"
+            ),
+            "tool_name": (
+                f"📤 <b>THÊM SHARE TOOL</b>\n{LINE}\n"
+                f"✅ Đã nhận file.\n"
+                f"✍️ Gõ <b>tên tool</b> rồi gửi vào đây (tối đa {TOOL_NAME_MAX} ký tự). "
+                f"Tên này hiện cho khách khi họ bấm vào Share Tool.\n"
+                f"<i>Muốn đổi file thì cứ gửi file khác.</i>"
+            ),
+            "tool_ren": (
+                f"✏️ <b>ĐỔI TÊN TOOL</b>\n{LINE}\n"
+                f"✍️ Gõ <b>tên mới</b> rồi gửi vào đây (tối đa {TOOL_NAME_MAX} ký tự)."
+            ),
             "cm_find": (
                 f"🔎 <b>TÌM KHÁCH</b>\n{LINE}\n"
                 f"Gõ <b>ID</b>, <b>@username</b> hoặc một phần <b>tên</b> của khách rồi gửi vào đây."
@@ -1166,7 +1205,7 @@ def build_prompts():
 
 BC_MAX = 3500  # độ dài tối đa 1 thông báo (khớp giới hạn của sunviw)
 build_prompts()
-PROMPT_BACK = {"amount": "dep", "gift": "dep", "fb_photo": "fb", "fb_text": "home", "sg_text": "home", "sg_reply": "adm:mail", "bc": "adm", "bc_text": "adm", "cm_find": "adm:cm", "cm_add": "adm:cm", "cm_sub": "adm:cm"}
+PROMPT_BACK = {"amount": "dep", "gift": "dep", "fb_photo": "fb", "fb_text": "home", "sg_text": "home", "sg_reply": "adm:mail", "bc": "adm", "bc_text": "adm", "cm_find": "adm:cm", "cm_add": "adm:cm", "cm_sub": "adm:cm", "tool_file": "adm:sh:0", "tool_name": "adm:sh:0", "tool_ren": "adm:sh:0"}
 
 # ============================== GỬI / SỬA TIN NHẮN ==============================
 
@@ -1189,7 +1228,7 @@ async def show(q, ctx, text, kb=None):
     """Thay thế nội dung tin nhắn hiện tại (sửa tại chỗ, không gửi tin mới).
     Riêng tin nhắn ảnh (QR) không sửa thành chữ được -> xóa rồi gửi tin mới."""
     msg = q.message
-    if getattr(msg, "photo", None):
+    if getattr(msg, "photo", None) or getattr(msg, "document", None):  # tin ảnh (QR) / tin file (Share Tool)
         await safe_delete(msg)
         return await ctx.bot.send_message(msg.chat_id, text, reply_markup=kb)
     try:
@@ -2071,6 +2110,12 @@ def prompt_of(st):
                 LINE + f"\n👤 Gửi riêng cho: <b>{esc(sr['name'] or 'Khách')}</b>\n💭 Góp ý: <i>{mail_snip(sr['text'], 300)}</i>\n\n",
                 1,
             )
+    if st["type"] == "tool_name" and st.get("fname"):  # đã nhận file: nhắc lại tên file + dung lượng
+        t = t.replace(LINE + "\n", LINE + f"\n📎 File: <b>{esc(_short(st['fname'], 60))}</b> · {fmt_size(st.get('fsize'))}\n", 1)
+    if st["type"] == "tool_ren" and st.get("tid"):
+        tr = db.execute("SELECT name FROM share_tools WHERE id=?", (st["tid"],)).fetchone()
+        if tr:
+            t = t.replace(LINE + "\n", LINE + f"\n🧰 Tên hiện tại: <b>{esc(tr['name'])}</b>\n", 1)
     return t
 
 
@@ -2498,6 +2543,17 @@ async def route(q, ctx, data):
         await notify_user_feedback(ctx.bot, db.execute("SELECT * FROM feedback WHERE id=?", (fid,)).fetchone())
         return
 
+    # ---------- Share Tool: khách xem danh sách tool, bấm vào để nhận file ----------
+    if data == "tls" or data.startswith("tls:"):
+        p = data.split(":")
+        await show(q, ctx, *tools_screen(int(p[1]) if len(p) > 1 and p[1].isdigit() else 0))
+        return
+    if data.startswith("tl:"):
+        p = data.split(":")
+        if len(p) < 2 or not p[1].isdigit():
+            return
+        return await tool_send(q, ctx, int(p[1]), int(p[2]) if len(p) > 2 and p[2].isdigit() else 0)
+
     # ---------- Gifcode / Feedback / Lịch sử ----------
     if data == "gift" or data.startswith("gift:"):  # gift:dep | gift:p:<id> = màn hình sẽ quay lại sau khi nhập mã
         back = data[5:]
@@ -2570,6 +2626,38 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     async def err(msg):
         await edit_or_send(ctx.bot, chat, mid, f"{prompt_of(st)}\n\n{msg}", kb_back)
+
+    if st["type"] in ("tool_file", "tool_name", "tool_ren"):  # Share Tool: admin chính đặt tên (thêm mới / đổi tên)
+        if not is_main(uid):
+            return
+        if st["type"] == "tool_file":
+            return await err("⚠️ Cần gửi <b>FILE</b> trước, sau đó mới đặt tên.")
+        name = " ".join(text.split())
+        if not name:
+            return await err("⚠️ Hãy gõ tên tool bằng chữ.")
+        if len(name) > TOOL_NAME_MAX:
+            return await err(f"⚠️ Tên quá dài ({len(name)}/{TOOL_NAME_MAX} ký tự). Hãy rút gọn.")
+        me = st.get("tid") or 0
+        if any(r["name"].casefold() == name.casefold() for r in db.execute("SELECT name FROM share_tools WHERE id<>?", (me,))):
+            return await err(f"⚠️ Đã có tool tên <b>{esc(name)}</b>. Hãy đặt tên khác.")
+        ctx.user_data.pop("await", None)
+        now = int(time.time())
+        if st["type"] == "tool_name":
+            cur = db.execute(
+                "INSERT INTO share_tools(name,file_id,file_unique_id,file_name,file_size,mime,added_by,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                (name, st["fid"], st.get("fuid"), st.get("fname"), st.get("fsize") or 0, st.get("mime"), uid, now, now),
+            )
+            tool = db.execute("SELECT * FROM share_tools WHERE id=?", (cur.lastrowid,)).fetchone()
+            await edit_or_send(  # tool đã lưu, khách thấy ngay; hỏi tiếp có thông báo lên box không
+                ctx.bot, chat, mid,
+                *tool_box_screen(tool, 0, f"✅ Đã thêm tool <b>{esc(name)}</b> — khách thấy ngay ở trang chủ."),
+            )
+            return
+        else:
+            ok = db.execute("UPDATE share_tools SET name=?, updated=? WHERE id=?", (name, now, me)).rowcount
+            note, page = (f"✅ Đã đổi tên thành <b>{esc(name)}</b>" if ok else "⚠️ Tool này không còn nữa."), st.get("page", 0)
+        await edit_or_send(ctx.bot, chat, mid, *tools_admin_screen(page, note))
+        return
 
     if st["type"] in ("bc", "bc_text"):  # admin (quyền broadcast) soạn thông báo toàn bot (chữ, có thể kèm ảnh) -> xem trước -> xác nhận
         if not has_perm(uid, "broadcast"):
@@ -2726,6 +2814,273 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
 
 
+# ============================== SHARE TOOL (admin chính gửi file + đặt tên -> khách bấm tên để nhận / tải xuống) ==============================
+
+
+def _short(s, n):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def tools_count():
+    return db.execute("SELECT COUNT(*) FROM share_tools").fetchone()[0]
+
+
+def _page_nav(prefix, page, pages):
+    nav = []
+    if page > 0:
+        nav.append(B("◀️ Trước", callback_data=f"{prefix}:{page - 1}"))
+    nav.append(B(f"{page + 1}/{pages}", callback_data=f"{prefix}:{page}"))
+    if page < pages - 1:
+        nav.append(B("Sau ▶️", callback_data=f"{prefix}:{page + 1}"))
+    return nav
+
+
+def tools_screen(page=0):
+    """Khách: danh sách tên tool (mới nhất lên đầu), bấm tên để nhận file."""
+    total = tools_count()
+    pages = max(1, -(-total // TOOLS_PER_PAGE))
+    page = min(max(page, 0), pages - 1)
+    rows = db.execute(
+        "SELECT id, name FROM share_tools ORDER BY id DESC LIMIT ? OFFSET ?", (TOOLS_PER_PAGE, page * TOOLS_PER_PAGE)
+    ).fetchall()
+    if not rows:
+        return f"🧰 <b>SHARE TOOL</b>\n{LINE}\n<i>Hiện chưa có tool nào được chia sẻ.</i>", back_home_kb()
+    text = (
+        f"🧰 <b>SHARE TOOL</b>\n{LINE}\n"
+        f"📦 Đang chia sẻ: <b>{total}</b> tool\n{LINE}\n"
+        f"Bấm vào tên tool để nhận file và tải xuống 👇"
+    )
+    kb = [[B(f"🧰 {_short(r['name'], TOOL_NAME_MAX)}", callback_data=f"tl:{r['id']}:{page}")] for r in rows]
+    if pages > 1:
+        kb.append(_page_nav("tls", page, pages))
+    kb.append([B("🏠 Trang chủ", callback_data="home")])
+    return text, K(kb)
+
+
+async def tool_send(q, ctx, tid, page=0):
+    """Khách bấm 1 tool: gửi file (tên tool admin đặt nằm ở chú thích, bấm vào file để tải xuống)."""
+    t = db.execute("SELECT * FROM share_tools WHERE id=?", (tid,)).fetchone()
+    if not t:
+        await show(q, ctx, *tools_screen(page))
+        return "Tool này không còn nữa."
+    cap = (
+        f"🧰 <b>{esc(t['name'])}</b>\n{LINE}\n"
+        f"📎 {esc(_short(t['file_name'], 60))} · {fmt_size(t['file_size'])}\n"
+        f"🕒 Đăng: {fmt_time(t['created'])}\n\n"
+        f"<i>Chạm vào file ở trên để tải xuống.</i>"
+    )
+    kb = K([[B("⬅️ Share Tool", callback_data=f"tls:{page}"), B("🏠 Trang chủ", callback_data="home")]])
+    try:
+        await ctx.bot.send_document(q.message.chat_id, t["file_id"], caption=cap, reply_markup=kb)
+    except TelegramError:
+        log.exception("Không gửi được file Share Tool #%s", tid)
+        return "⚠️ Không gửi được file này, vui lòng báo admin."
+    now = int(time.time())  # ghi nhận khách này đã nhận file (mỗi lần bấm +1 lượt)
+    db.execute(
+        "INSERT INTO share_tool_dl(tool_id,user_id,cnt,first_at,last_at) VALUES(?,?,1,?,?) "
+        "ON CONFLICT(tool_id,user_id) DO UPDATE SET cnt=cnt+1, last_at=excluded.last_at",
+        (tid, q.from_user.id, now, now),
+    )
+    await safe_delete(q.message)  # thay tin danh sách bằng tin file (giữ khung chat gọn)
+
+
+def tool_box_text(t, bot_user=None):
+    """Tin công khai khi admin chọn thông báo tool mới lên box. KHÔNG kèm file: khách vào bot để lấy (nên vẫn thống kê được ai đã tải)."""
+    where = f"<b>@{esc(bot_user)}</b>" if bot_user else "bot"
+    return (
+        f"🧰 <b>TOOL MỚI</b>\n{LINE}\n"
+        f"📦 Tên tool: <b>{esc(t['name'])}</b>\n"
+        f"📎 {esc(_short(t['file_name'], 40))} · {fmt_size(t['file_size'])}\n"
+        f"🕐 {fmt_time(time.time())}\n{LINE}\n"
+        f"👉 Vào {where} → 🧰 <b>Share Tool</b> → chọn <b>{esc(t['name'])}</b> để tải về"
+    )
+
+
+def tool_box_screen(t, page=0, note=""):
+    """Sau khi thêm tool: hỏi admin có thông báo lên box không."""
+    warn = (
+        ""
+        if NOTIFY_CHAT is not None
+        else "\n\n⚠️ <i>Chưa cấu hình box (FEEDBACK_CHAT_ID / NOTIFY_CHAT_ID) — nếu chọn thông báo thì bot cũng chưa đăng được.</i>"
+    )
+    text = (
+        (f"{note}\n\n" if note else "")
+        + f"📢 <b>THÔNG BÁO LÊN BOX?</b>\n{LINE}\n"
+        + f"🧰 <b>{esc(t['name'])}</b> · {fmt_size(t['file_size'])}\n{LINE}\n"
+        + "Có <b>thông báo tool này lên box</b> không?\n"
+        + "<i>Thông báo: box nhận tin TOOL MỚI kèm tên tool và hướng dẫn vào bot để tải. File không đăng ở box, "
+        + "khách vẫn lấy qua bot nên vẫn xem được ai đã tải.\n"
+        + "Không thông báo: bot chỉ lưu tool, khách thấy ở mục Share Tool.</i>"
+        + warn
+    )
+    kb = K(
+        [
+            [B("📢 Thông báo lên box", callback_data=f"adm:sh:box:{t['id']}:{page}")],
+            [B("🔒 Không thông báo", callback_data=f"adm:sh:skip:{t['id']}:{page}")],
+        ]
+    )
+    return text, kb
+
+
+def tools_admin_screen(page=0, note=""):
+    """Admin chính: danh sách tool + thêm / đổi tên / xóa."""
+    total = tools_count()
+    pages = max(1, -(-total // TOOLS_ADM_PER_PAGE))
+    page = min(max(page, 0), pages - 1)
+    rows = db.execute(
+        "SELECT t.*, (SELECT COUNT(*) FROM share_tool_dl d WHERE d.tool_id=t.id) AS n_user, "
+        "(SELECT COALESCE(SUM(cnt),0) FROM share_tool_dl d WHERE d.tool_id=t.id) AS n_dl "
+        "FROM share_tools t ORDER BY t.id DESC LIMIT ? OFFSET ?",
+        (TOOLS_ADM_PER_PAGE, page * TOOLS_ADM_PER_PAGE),
+    ).fetchall()
+    out, btns = [], []
+    for t in rows:
+        out.append(
+            f"🧰 <code>#{t['id']}</code> <b>{esc(t['name'])}</b>\n"
+            f"      📎 {esc(_short(t['file_name'], 40))} · {fmt_size(t['file_size'])} · {fmt_time(t['created'])}\n"
+            f"      📥 <b>{t['n_user']}</b> khách đã tải · {t['n_dl']} lượt" + (" · 📢 đã báo box" if t["boxed"] else "")
+        )
+        btns.append(
+            [
+                B(f"👥 #{t['id']} ({t['n_user']})", callback_data=f"adm:sh:dl:{t['id']}:{page}:0"),
+                B(f"✏️ #{t['id']}", callback_data=f"adm:sh:ren:{t['id']}:{page}"),
+                B(f"🗑 #{t['id']}", callback_data=f"adm:sh:del:{t['id']}:{page}"),
+            ]
+        )
+    body = "\n".join(out) if out else "<i>Chưa có tool nào. Bấm ➕ Thêm Tool để gửi file đầu tiên.</i>"
+    text = (
+        (f"{note}\n\n" if note else "")
+        + f"📤 <b>SHARE TOOL</b> · {total} tool\n{LINE}\n{body}\n{LINE}\n"
+        + "<i>Khách bấm 🧰 Share Tool ở trang chủ → chọn tên tool → nhận file để tải xuống.</i>\n"
+        + "<i>👥 xem ai đã tải · ✏️ đổi tên · 🗑 xóa</i>"
+    )
+    btns.append([B("➕ Thêm Tool", callback_data="adm:sh:add")])
+    if pages > 1:
+        btns.append(_page_nav("adm:sh", page, pages))
+    btns.append([B("⬅️ Bảng admin", callback_data="adm")])
+    return text, K(btns)
+
+
+def tool_dl_screen(tid, page=0, dpage=0):
+    """Admin chính: những khách đã nhận file của 1 tool (lần tải gần nhất lên đầu). None nếu tool không còn."""
+    t = db.execute("SELECT * FROM share_tools WHERE id=?", (tid,)).fetchone()
+    if not t:
+        return None
+    tot = db.execute("SELECT COUNT(*), COALESCE(SUM(cnt),0) FROM share_tool_dl WHERE tool_id=?", (tid,)).fetchone()
+    n_user, n_dl = tot[0], tot[1]
+    pages = max(1, -(-n_user // TOOL_DL_PER_PAGE))
+    dpage = min(max(dpage, 0), pages - 1)
+    rows = db.execute(
+        "SELECT d.user_id, d.cnt, d.first_at, d.last_at, u.name, u.username FROM share_tool_dl d "
+        "LEFT JOIN users u ON u.id=d.user_id WHERE d.tool_id=? ORDER BY d.last_at DESC, d.user_id LIMIT ? OFFSET ?",
+        (tid, TOOL_DL_PER_PAGE, dpage * TOOL_DL_PER_PAGE),
+    ).fetchall()
+    lines = []
+    for i, r in enumerate(rows, dpage * TOOL_DL_PER_PAGE + 1):
+        un = f" · @{esc(r['username'])}" if r["username"] else ""
+        again = f" · <b>{r['cnt']}</b> lần" if r["cnt"] > 1 else ""
+        lines.append(
+            f"{i}. <b>{esc(r['name'] or 'Khách')}</b>{un}\n"
+            f"      🆔 <code>{r['user_id']}</code>{again} · gần nhất {fmt_time(r['last_at'])}"
+        )
+    body = "\n".join(lines) if lines else "<i>Chưa có khách nào tải tool này.</i>"
+    text = (
+        f"👥 <b>AI ĐÃ TẢI TOOL</b>\n{LINE}\n"
+        f"🧰 <b>{esc(t['name'])}</b> <code>#{tid}</code>\n"
+        f"📥 <b>{n_user}</b> khách · <b>{n_dl}</b> lượt tải\n{LINE}\n"
+        f"{body}\n{LINE}\n"
+        f"<i>Tính khi bot đã gửi file cho khách (Telegram không báo khách có bấm tải về máy hay không).</i>"
+    )
+    kb = []
+    if pages > 1:
+        kb.append(_page_nav(f"adm:sh:dl:{tid}:{page}", dpage, pages))
+    kb.append([B("⬅️ Danh sách tool", callback_data=f"adm:sh:{page}")])
+    return text, K(kb)
+
+
+async def tool_admin_route(q, ctx, data, uid):
+    p = data.split(":")  # adm:sh:<trang> | adm:sh:add | adm:sh:ren|del|ydel|box|skip:<id>:<trang> | adm:sh:dl:<id>:<trang>:<trang khách>
+    sub = p[2] if len(p) > 2 else "0"
+    if sub.isdigit():
+        await show(q, ctx, *tools_admin_screen(int(sub)))
+        return
+    if sub == "add":
+        await start_prompt(q, ctx, "tool_file", "adm:sh:0")
+        return
+    tid = int(p[3]) if len(p) > 3 and p[3].isdigit() else 0
+    page = int(p[4]) if len(p) > 4 and p[4].isdigit() else 0
+    t = db.execute("SELECT * FROM share_tools WHERE id=?", (tid,)).fetchone()
+    if not t:
+        await show(q, ctx, *tools_admin_screen(page))
+        return "Tool này không còn nữa."
+    if sub == "skip":
+        await show(q, ctx, *tools_admin_screen(page, "🔒 Không thông báo lên box."))
+        return
+    if sub == "box":
+        # giữ chỗ trước (chống bấm đúp -> đăng trùng); đăng không được thì trả lại để admin thử lại sau khi sửa cấu hình
+        if not db.execute("UPDATE share_tools SET boxed=? WHERE id=? AND COALESCE(boxed,0)=0", (int(time.time()), tid)).rowcount:
+            await show(q, ctx, *tools_admin_screen(page, "📢 Tool này đã được thông báo lên box rồi."))
+            return
+        posted = False
+        try:
+            posted = await post_box(ctx.bot, tool_box_text(t, await bot_username(ctx.bot)))
+        finally:
+            if not posted:
+                db.execute("UPDATE share_tools SET boxed=0 WHERE id=?", (tid,))
+        if not posted:
+            note = "⚠️ Chưa đăng được lên box (chưa cấu hình FEEDBACK_CHAT_ID / NOTIFY_CHAT_ID, hoặc bot chưa có quyền gửi tin)."
+            await show(q, ctx, *tool_box_screen(t, page, note))
+            return
+        await show(q, ctx, *tools_admin_screen(page, "📢 Đã thông báo tool lên box."))
+        return
+    if sub == "dl":
+        dpage = int(p[5]) if len(p) > 5 and p[5].isdigit() else 0
+        await show(q, ctx, *tool_dl_screen(tid, page, dpage))
+        return
+    if sub == "ren":
+        await start_prompt(q, ctx, "tool_ren", f"adm:sh:{page}", tid=tid, page=page)
+        return
+    if sub == "del":
+        text = (
+            f"🗑 <b>XÓA TOOL?</b>\n{LINE}\n"
+            f"🧰 <b>{esc(t['name'])}</b>\n📎 {esc(_short(t['file_name'], 40))} · {fmt_size(t['file_size'])}\n{LINE}\n"
+            f"⚠️ <i>Khách sẽ không thấy tool này nữa và danh sách người đã tải cũng bị xóa. Muốn đăng lại phải gửi file lại.</i>"
+        )
+        await show(
+            q, ctx, text,
+            K([[B("✅ Xóa", callback_data=f"adm:sh:ydel:{tid}:{page}"), B("⬅️ Hủy", callback_data=f"adm:sh:{page}")]]),
+        )
+        return
+    if sub == "ydel":
+        db.execute("DELETE FROM share_tools WHERE id=?", (tid,))
+        db.execute("DELETE FROM share_tool_dl WHERE tool_id=?", (tid,))
+        await show(q, ctx, *tools_admin_screen(page))
+        return "~🗑 Đã xóa tool."
+
+
+async def tool_file_received(ctx, user, st, doc):
+    """Admin chính gửi file (dạng Document) ở bước thêm tool -> chuyển sang bước đặt tên."""
+    if not is_main(user["id"]):
+        return
+    chat, mid = st["chat"], st["msg"]
+    back = st.get("back") or PROMPT_BACK[st["type"]]
+    if not doc:  # gửi ảnh thường / không phải file
+        await edit_or_send(
+            ctx.bot, chat, mid,
+            f"{prompt_of(st)}\n\n⚠️ <b>Cần gửi dạng FILE (Document).</b> Với ảnh: chọn <b>gửi dạng File</b>.",
+            K([[B("⬅️ Quay lại", callback_data=back)]]),
+        )
+        return
+    nst = {
+        "type": "tool_name", "chat": chat, "msg": mid, "back": back,
+        "fid": doc.file_id, "fuid": doc.file_unique_id, "fname": doc.file_name or "tool",
+        "fsize": doc.file_size or 0, "mime": doc.mime_type or "",
+    }
+    ctx.user_data["await"] = nst
+    await edit_or_send(ctx.bot, chat, mid, prompt_of(nst), K([[B("⬅️ Hủy", callback_data=back)]]))
+
+
 # ============================== FEEDBACK (ảnh + nội dung -> admin duyệt -> đăng lên box) ==============================
 
 
@@ -2840,6 +3195,9 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     doc = m.document
     caption = (m.caption or "").strip()
     await safe_delete(m)  # file_id vẫn dùng được sau khi xóa tin gốc
+    if st and st["type"] in ("tool_file", "tool_name"):  # admin chính đang gửi file cho Share Tool
+        await tool_file_received(ctx, get_user(m.from_user), st, doc)
+        return
     if not st or st["type"] not in ("fb_photo", "fb_text", "bc", "bc_text"):
         return
     user = get_user(m.from_user)
@@ -3604,6 +3962,7 @@ def admin_panel(uid):
         f"🎁 Gifcode còn lượt: <b>{n_gift}</b>\n"
         + (f"📮 Hòm thư: <b>{n_sg}</b> góp ý chưa đọc\n" if "mail" in perms else "")
         + (f"⚠️ Đơn key đang chờ sunviw: <b>{n_pur}</b>\n" if n_pur and is_main(uid) else "")
+        + (f"🧰 Share Tool: <b>{tools_count()}</b> tool\n" if is_main(uid) else "")
         + f"{LINE}\n"
     )
     if not is_main(uid):
@@ -3635,6 +3994,8 @@ def admin_panel(uid):
         ops.append(B("🗑 Xóa Thông Báo", callback_data="adm:bcl"))
     if ops:
         rows.append(ops)
+    if is_main(uid):  # Share Tool: chỉ admin chính (gửi file + đặt tên cho khách tải về)
+        rows.append([B("📤 Share Tool", callback_data="adm:sh:0")])
     if "broadcast" in perms:
         rows.append([B("📢 Thông Báo Toàn Bot", callback_data="bc:go")])
     rows.append([B("📖 Lệnh Khác", callback_data="adm:help"), B("🏠 Trang chủ", callback_data="home")])
@@ -4793,6 +5154,10 @@ async def admin_route(q, ctx, data, uid):
     if data == "adm:help":
         await show(q, ctx, admin_help(uid), back)
         return
+    if data.startswith("adm:sh"):  # Share Tool: chỉ admin chính
+        if not is_main(uid):
+            return "⛔ Chỉ admin chính được quản lý Share Tool."
+        return await tool_admin_route(q, ctx, data, uid)
     if data.startswith(("adm:mail", "adm:mv:", "adm:md:", "adm:mra", "adm:mr:", "adm:mrs:")):  # hòm thư góp ý: quyền "mail"
         if not has_perm(uid, "mail"):
             return "⛔ Bạn chưa được cấp quyền Hòm thư góp ý."
@@ -4894,6 +5259,8 @@ def admin_help(uid):
             "<code>/broadcast Nội dung</code>  gửi thông báo tới TẤT CẢ khách (có xem trước + xác nhận)\n"
             f"   📸 Muốn kèm ảnh (tối đa {FB_PHOTOS_MAX}): bấm nút <b>Thông Báo Toàn Bot</b> hoặc gõ <code>/broadcast</code> rồi gửi ảnh"
         )
+    if is_main(uid):
+        out.append("📤 <b>Share Tool</b> (gửi file + đặt tên để khách tải về)\n<i>Mở bằng <code>/admin</code> → 📤 Share Tool.</i>")
     out.append("<code>/id</code>  xem ID của bạn / ID của chat (gõ trong box để lấy ID box)")
     out.append(
         f"{LINE}\n<i>Game, giá gói, link game, CSKH, box... chỉnh ở <b>panel sunviw → tab Bot Tele</b>. "
