@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS promos(
     game TEXT, pkg_code TEXT, min_amount INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1, ends INTEGER, created INTEGER);
 CREATE INDEX IF NOT EXISTS idx_logs_user ON logs(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_logs_at ON logs(at);
 CREATE TABLE IF NOT EXISTS purchases(
     id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL UNIQUE, user_id INTEGER NOT NULL,
     game TEXT NOT NULL, pkg_code TEXT NOT NULL, days INTEGER NOT NULL,
@@ -3577,6 +3578,7 @@ def admin_panel(uid):
     rows.append(row)
     if is_main(uid):  # Quản lý khách + Hòm thư góp ý: CHỈ admin chính thấy (admin phụ không có nút, bấm lén cũng bị chặn ở admin_route)
         rows.append([B("👥 Quản Lý Khách", callback_data="adm:cm"), B(f"📮 Hòm Thư ({n_sg})" if n_sg else "📮 Hòm Thư", callback_data="adm:mail")])
+        rows.append([B("📜 Lịch Sử Giao Dịch", callback_data="adm:txh:a:1:0")])  # lịch sử nạp tiền + mua key của TOÀN BỘ khách
     if "broadcast" in perms:
         rows.append([B("📢 Thông Báo Toàn Bot", callback_data="bc:go")])
     rows.append([B("📖 Lệnh Khác", callback_data="adm:help"), B("🏠 Trang chủ", callback_data="home")])
@@ -4403,6 +4405,102 @@ async def cm_route(q, ctx, data, uid):
         return "~🚫 Đã khóa tài khoản này." if new else "~✅ Đã mở khóa tài khoản này."
 
 
+# ============================== LỊCH SỬ GIAO DỊCH TOÀN BOT (CHỈ ADMIN CHÍNH) ==============================
+# Hiện lịch sử NẠP TIỀN + MUA KEY của TẤT CẢ khách (đọc từ bảng logs), mới nhất lên đầu. Lọc theo loại / khoảng thời gian, phân trang.
+# Callback: adm:txh:<loại a|d|k>:<ngày 1|7|30|0>:<trang>   (1 = hôm nay · 0 = toàn bộ thời gian)
+TH_PER_PAGE = 8
+TH_FLT = {
+    "a": ("📋 Tất cả", "l.kind IN ('deposit','key')"),
+    "d": ("💰 Nạp tiền", "l.kind='deposit'"),
+    "k": ("🔑 Mua key", "l.kind='key'"),
+}
+TH_RANGE = {1: "Hôm nay", 7: "7 ngày", 30: "30 ngày", 0: "Toàn bộ"}
+
+
+def th_since(rng):
+    """Mốc thời gian bắt đầu (giây). 1 = 00:00 hôm nay theo giờ VN · 7 / 30 = N ngày gần nhất · 0 = từ đầu."""
+    if rng == 0:
+        return 0
+    if rng == 1:
+        return int(datetime.now(VN).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    return int(time.time()) - rng * 86400
+
+
+def th_line(r):
+    name = (r["name"] or "Khách")[:30]
+    who = f"<b>{esc(name)}</b>" + (f" @{esc(r['username'])}" if r["username"] else "") + f" · <code>{r['user_id']}</code>"
+    t = fmt_time(r["at"] or 0)
+    if r["kind"] == "deposit":
+        bonus = int(r["extra"]) if (r["extra"] or "").isdigit() else 0
+        note = f" <i>(gồm {money(bonus)} ưu đãi)</i>" if bonus else ""
+        return f"💰 <b>{t}</b> · {who}\n      Nạp tiền <b>+{money(r['amount'])}</b>{note} · <i>{esc(r['detail'])}</i>"
+    if r["amount"] < 0:
+        head = f"Mua key <b>{esc(r['detail'])}</b> <b>-{money(-r['amount'])}</b>"
+    else:
+        head = f"Nhận key <b>{esc(r['detail'])}</b> <b>0đ</b>"
+    return f"🔑 <b>{t}</b> · {who}\n      {head}\n      <code>{esc(r['extra'])}</code>"
+
+
+def th_screen(flt="a", rng=1, page=0):
+    flt = flt if flt in TH_FLT else "a"
+    rng = rng if rng in TH_RANGE else 1
+    label, cond = TH_FLT[flt]
+    since = th_since(rng)
+    st = db.execute(
+        "SELECT COUNT(*) n, "
+        "COALESCE(SUM(CASE WHEN l.kind='deposit' THEN 1 END),0) n_dep, "
+        "COALESCE(SUM(CASE WHEN l.kind='deposit' THEN l.amount END),0) s_dep, "
+        "COALESCE(SUM(CASE WHEN l.kind='key' THEN 1 END),0) n_key, "
+        "COALESCE(SUM(CASE WHEN l.kind='key' THEN -l.amount END),0) s_key "
+        f"FROM logs l WHERE {cond} AND l.at>=?",
+        (since,),
+    ).fetchone()
+    n = st["n"]
+    pages = max(1, -(-n // TH_PER_PAGE))
+    page = min(max(page, 0), pages - 1)
+    rows = db.execute(
+        "SELECT l.*, u.name, u.username FROM logs l LEFT JOIN users u ON u.id=l.user_id "
+        f"WHERE {cond} AND l.at>=? ORDER BY l.at DESC, l.id DESC LIMIT ? OFFSET ?",
+        (since, TH_PER_PAGE, page * TH_PER_PAGE),
+    ).fetchall()
+    body = "\n".join(th_line(r) for r in rows) if rows else "<i>Chưa có giao dịch nào trong khoảng này.</i>"
+    stats = []
+    if flt in ("a", "d"):
+        stats.append(f"💰 Nạp: <b>{st['n_dep']}</b> lần · <b>+{money(st['s_dep'])}</b>")
+    if flt in ("a", "k"):
+        stats.append(f"🔑 Key: <b>{st['n_key']}</b> lượt · <b>{money(st['s_key'])}</b>")
+    text = (
+        f"📜 <b>LỊCH SỬ GIAO DỊCH TOÀN BOT</b>\n{LINE}\n"
+        f"🔎 Đang xem: <b>{label}</b> · <b>{TH_RANGE[rng]}</b>\n"
+        + "\n".join(stats)
+        + f"\n{LINE}\n{body}\n{LINE}\n"
+        f"<i>Trang {page + 1}/{pages} · {n} giao dịch. Tiền nạp đã gồm ưu đãi tặng thêm (nếu có).</i>"
+    )
+    kb = [
+        [B(("• " if flt == f else "") + TH_FLT[f][0], callback_data=f"adm:txh:{f}:{rng}:0") for f in TH_FLT],
+        [B(("• " if rng == d else "") + TH_RANGE[d], callback_data=f"adm:txh:{flt}:{d}:0") for d in TH_RANGE],
+    ]
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(B("◀️ Mới hơn", callback_data=f"adm:txh:{flt}:{rng}:{page - 1}"))
+        nav.append(B(f"{page + 1}/{pages}", callback_data=f"adm:txh:{flt}:{rng}:{page}"))
+        if page < pages - 1:
+            nav.append(B("Cũ hơn ▶️", callback_data=f"adm:txh:{flt}:{rng}:{page + 1}"))
+        kb.append(nav)
+    kb.append([B("⬅️ Bảng admin", callback_data="adm")])
+    return text, K(kb)
+
+
+async def th_route(q, ctx, data, uid):
+    """adm:txh:<loại>:<ngày>:<trang>. Quyền (chỉ admin chính) đã kiểm tra ở admin_route."""
+    p = data.split(":")
+    flt = p[2] if len(p) > 2 else "a"
+    rng = int(p[3]) if len(p) > 3 and p[3].isdigit() else 1
+    page = int(p[4]) if len(p) > 4 and p[4].isdigit() else 0
+    await show(q, ctx, *th_screen(flt, rng, page))
+
+
 async def admin_route(q, ctx, data, uid):
     chat = q.message.chat_id
     if data == "adm":
@@ -4422,9 +4520,11 @@ async def admin_route(q, ctx, data, uid):
     if data == "adm:help":
         await show(q, ctx, admin_help(uid), back)
         return
-    if data.startswith(("adm:mail", "adm:mv:", "adm:md:", "adm:mra", "adm:mr:", "adm:mrs:", "adm:cm")):  # hòm thư góp ý + quản lý khách: CHỈ admin chính
+    if data.startswith(("adm:mail", "adm:mv:", "adm:md:", "adm:mra", "adm:mr:", "adm:mrs:", "adm:cm", "adm:txh")):  # hòm thư góp ý + quản lý khách + lịch sử giao dịch: CHỈ admin chính
         if not is_main(uid):
             return "⛔ Mục này chỉ dành cho admin chính."
+        if data.startswith("adm:txh"):
+            return await th_route(q, ctx, data, uid)
         if data.startswith("adm:cm"):
             return await cm_route(q, ctx, data, uid)
         return await mail_route(q, ctx, data, uid)
@@ -4499,7 +4599,7 @@ def admin_help(uid):
     if perms & {"deposit", "feedback"}:
         out.append("<code>/pending</code>  xem đơn nạp &amp; feedback đang chờ duyệt")
     if is_main(uid):
-        out.append("👥 <b>Quản lý khách</b> · 📮 <b>Hòm thư góp ý</b> (đọc &amp; ✉️ trả lời riêng từng khách): <code>/admin</code> → nút tương ứng (chỉ admin chính thấy)")
+        out.append("👥 <b>Quản lý khách</b> · 📮 <b>Hòm thư góp ý</b> (đọc &amp; ✉️ trả lời riêng từng khách) · 📜 <b>Lịch sử giao dịch</b> (nạp tiền + mua key của toàn bộ khách): <code>/admin</code> → nút tương ứng (chỉ admin chính thấy)")
     if "broadcast" in perms:
         out.append(
             "<code>/broadcast Nội dung</code>  gửi thông báo tới TẤT CẢ khách (có xem trước + xác nhận)\n"
