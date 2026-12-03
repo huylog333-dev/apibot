@@ -128,7 +128,9 @@ TOOL_DL_PER_PAGE = 8  # số khách mỗi trang trong danh sách "ai đã tải"
 TOOL_HTML_MAX = 3 * 1024 * 1024  # dung lượng file HTML tối đa
 TOOL_FIELD_MAX = 3500  # số ký tự tối đa khách nhập vào 1 ô
 TOOL_OPT_MAX = 40  # số lựa chọn tối đa hiện thành nút cho 1 ô chọn
-TOOL_COOLDOWN = 3  # giây tối thiểu giữa 2 lần chạy tool của cùng 1 khách
+TOOL_COOLDOWN = 1  # giây tối thiểu giữa 2 lần chạy tool của cùng 1 khách
+TOOL_HIST_MAX = 60  # số lượt tối đa được giữ trong 1 phiên dùng tool; số ván tối thiểu của từng tool do bot TỰ ĐỌC từ logic file HTML (detectNeed), không cố định
+TOOL_NEED_MAX = 30  # số ván tối thiểu lớn nhất bot còn tin là "điều kiện tích ván" khi đọc logic (lớn hơn = coi là hằng số khác, vd độ dài MD5)
 TOOL_TIMEOUT = 30  # quá số giây này tool bị dừng
 TOOL_PARALLEL = 2  # số tool chạy cùng lúc tối đa (tránh quá tải server)
 TOOL_NODE = os.getenv("TOOL_NODE", "").strip() or "node"
@@ -334,6 +336,7 @@ _ensure_cols(
 _ensure_cols("share_tools", {"kind": "TEXT NOT NULL DEFAULT 'file'", "html": "TEXT", "schema": "TEXT"})  # kind 'html' = tool chạy trong bot (html = mã nguồn, schema = ô nhập / nút bot đọc được)
 _ensure_cols("share_tools", {"boxed": "INTEGER NOT NULL DEFAULT 0"})  # thời điểm đã thông báo tool lên box (0 = chưa) — chống đăng trùng
 _ensure_cols("feedback", {"game": "TEXT"})  # game khách chọn khi gửi feedback
+_ensure_cols("feedback", {"tool": "TEXT"})  # feedback Tool Free: tên tool khách chọn (lưu tên, tool bị xóa vẫn còn)
 _ensure_cols("feedback", {"photos": "TEXT", "album": "TEXT"})  # photos = JSON list file_id (nhiều ảnh); album = JSON list message_id album ở chat khách (để xóa)
 _ensure_cols("users", {"blocked": "INTEGER NOT NULL DEFAULT 0"})  # khách đã chặn bot -> broadcast bỏ qua
 _ensure_cols("users", {"banned": "INTEGER NOT NULL DEFAULT 0"})  # admin chính khóa tài khoản khách (không dùng được bot)
@@ -2114,8 +2117,11 @@ def gift_blocked(uid):
 
 
 def prompt_of(st):
-    """Lời nhắc nhập liệu; feedback thì kèm tên game khách đã chọn."""
+    """Lời nhắc nhập liệu; feedback thì kèm tên game / tool free khách đã chọn."""
     t = PROMPTS[st["type"]].replace("{n}", str(len(st.get("photos") or [])))
+    if st["type"] in ("fb_photo", "fb_text") and st.get("tool"):
+        t = t.replace(LINE + "\n", LINE + f"\n🧰 Tool Free: <b>{esc(st['tool'])}</b>\n", 1)
+        t = t.replace("ảnh key dùng được + “Key ngon, hỗ trợ nhiệt tình!”", "ảnh kết quả tool + “Tool dùng ổn, cảm ơn shop!”")
     if st["type"] in ("fb_photo", "fb_text") and st.get("game"):
         gm = db.execute("SELECT name FROM games WHERE code=?", (st["game"],)).fetchone()
         if gm:
@@ -2155,13 +2161,50 @@ async def start_prompt(q, ctx, kind, back=None, **extra):
 
 
 def fb_game_screen():
-    """Bước chọn game khi gửi feedback (game đang bán; kể cả game đang OFF — khách vẫn góp ý được)."""
+    """Bước chọn game khi gửi feedback (game đang bán; kể cả game đang OFF — khách vẫn góp ý được) + mục Tool Free."""
     games = db.execute("SELECT * FROM games WHERE api=1 AND sell=1 ORDER BY sort, code").fetchall()
+    tail = [[B("🧰 Feedback Tool Free", callback_data="fbt")]] if tools_count() else []
+    tail.append([B("🏠 Trang chủ", callback_data="home")])
     if not games:
-        return (f"💬 <b>GỬI FEEDBACK</b>\n{LINE}\n🔧 Hệ thống đang bảo trì, bạn quay lại gửi feedback sau nhé!", back_home_kb())
+        note = "👇 Bạn vẫn gửi được feedback <b>Tool Free</b>." if tools_count() else "🔧 Hệ thống đang bảo trì, bạn quay lại gửi feedback sau nhé!"
+        return f"💬 <b>GỬI FEEDBACK</b>\n{LINE}\n{note}", K(tail)
     btns = [B(g["name"], callback_data=f"fbg:{g['code']}") for g in games]
-    rows = [btns[i : i + 2] for i in range(0, len(btns), 2)] + [[B("🏠 Trang chủ", callback_data="home")]]
+    rows = [btns[i : i + 2] for i in range(0, len(btns), 2)] + tail
     return f"💬 <b>GỬI FEEDBACK</b>\n{LINE}\n🎮 Bạn muốn feedback cho <b>game nào</b>? 👇", K(rows)
+
+
+def fb_used_tool(uid, tid):
+    """Tool (còn tồn tại) mà khách này đã từng dùng / nhận file; None nếu chưa."""
+    return db.execute(
+        "SELECT t.id, t.name FROM share_tools t JOIN share_tool_dl d ON d.tool_id=t.id WHERE d.user_id=? AND t.id=?",
+        (uid, tid),
+    ).fetchone()
+
+
+def fb_tool_screen(uid, page=0):
+    """Feedback Tool Free: khách chọn tên tool mình đã dùng (mới dùng nhất lên đầu)."""
+    rows = db.execute(
+        "SELECT t.id, t.name FROM share_tools t JOIN share_tool_dl d ON d.tool_id=t.id "
+        "WHERE d.user_id=? ORDER BY d.last_at DESC, t.id DESC",
+        (uid,),
+    ).fetchall()
+    head = f"🧰 <b>FEEDBACK TOOL FREE</b>\n{LINE}\n"
+    foot = [B("⬅️ Quay lại", callback_data="fb"), B("🏠 Trang chủ", callback_data="home")]
+    if not rows:
+        return (
+            head + "Bạn chưa dùng tool free nào. Hãy dùng thử 1 tool rồi quay lại gửi feedback nhé!",
+            K([[B("🧰 Share Tool", callback_data="tls")], foot]),
+        )
+    pages = max(1, -(-len(rows) // TOOLS_PER_PAGE))
+    page = min(max(page, 0), pages - 1)
+    kb = [
+        [B(f"🧰 {_short(r['name'], TOOL_NAME_MAX)}", callback_data=f"fbu:{r['id']}")]
+        for r in rows[page * TOOLS_PER_PAGE : (page + 1) * TOOLS_PER_PAGE]
+    ]
+    if pages > 1:
+        kb.append(_page_nav("fbt", page, pages))
+    kb.append(foot)
+    return head + "Bạn muốn feedback cho <b>tool nào</b> đã dùng? 👇", K(kb)
 
 
 # ============================== GAME ĐÃ MUA KEY ==============================
@@ -2296,6 +2339,9 @@ async def route(q, ctx, data):
     prev_wait = ctx.user_data.pop("await", None)  # giữ lại để nút "Gửi chỉ ảnh" (bc:np) còn đọc được ảnh đã nhận
     if user["banned"] and not is_admin(uid):  # tài khoản bị admin chính khóa
         return "⛔ Tài khoản của bạn đã bị khóa. Vui lòng liên hệ CSKH."
+
+    if not data.startswith(TOOL_SESSION_CALLBACKS):  # bấm Quay lại / Trang chủ / mục khác -> xóa dữ liệu tool
+        tool_drop(ctx)
 
     if data == "home":
         await refresh_keys(uid, timeout=3)
@@ -2581,7 +2627,7 @@ async def route(q, ctx, data):
         if len(p) < 2 or not p[1].isdigit():
             return
         return await tool_send(q, ctx, int(p[1]), int(p[2]) if len(p) > 2 and p[2].isdigit() else 0)
-    if data.startswith("tlv:") or data in ("tlp", "tlg", "tlc") or data.startswith(("tlk:", "tla:")):
+    if data.startswith(TOOL_SESSION_CALLBACKS):
         return await tool_cb(q, ctx, data, user)
 
     # ---------- Gifcode / Feedback / Lịch sử ----------
@@ -2591,6 +2637,17 @@ async def route(q, ctx, data):
         return
     if data == "fb":
         await show(q, ctx, *fb_game_screen())
+        return
+    if data == "fbt" or data.startswith("fbt:"):  # Feedback Tool Free: danh sách tool khách đã dùng
+        p = data.split(":")
+        await show(q, ctx, *fb_tool_screen(uid, int(p[1]) if len(p) > 1 and p[1].isdigit() else 0))
+        return
+    if data.startswith("fbu:"):  # khách chọn 1 tool để feedback
+        tool = fb_used_tool(uid, int(data[4:])) if data[4:].isdigit() else None
+        if not tool:
+            await show(q, ctx, *fb_tool_screen(uid))
+            return "Tool này không còn trong danh sách."
+        await start_prompt(q, ctx, "fb_photo", "fbt", tool=tool["name"])
         return
     if data == "sg":  # khách gửi góp ý (chữ) -> vào hòm thư admin
         await start_prompt(q, ctx, "sg_text")
@@ -2825,7 +2882,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif st["type"] == "fb_text":
         if not text:
             return await err("⚠️ Hãy gõ nội dung feedback bằng chữ.")
-        await fb_preview(ctx, user, chat, mid, st.get("photos") or [], text, st.get("game"))
+        await fb_preview(ctx, user, chat, mid, st.get("photos") or [], text, st.get("game"), st.get("tool"))
 
     elif st["type"] == "sg_text":  # góp ý riêng cho admin -> lưu vào hòm thư (admin tự vào Bảng admin để đọc)
         if not text:
@@ -3259,10 +3316,23 @@ function cdnFetch(url) {
 }
 
 // ------------------------------------------------------------------ nạp trang
-async function loadPage(html) {
+function seededRandom(seed) {
+  // mulberry32: cùng seed -> cùng chuỗi số, để phát lại các lượt trước ra đúng như khách đã thấy
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+async function loadPage(html, seed) {
   const state = {
+    ivSeq: 0, liveIv: new Map(),
     pending: 0, live: new Set(), intervals: 0, lastMut: Date.now(), lastTimer: Date.now(),
-    alerts: [], logs: [], errors: [], skippedScripts: [], loadedScripts: [], clickTargets: new Set(),
+    alerts: [], logs: [], errors: [], skippedScripts: [], loadedScripts: [], clickTargets: new Set(), touched: new Set(), rec: false,
   };
 
   class Loader extends ResourceLoader {
@@ -3295,7 +3365,8 @@ async function loadPage(html) {
   const beforeParse = (window) => {
     // ---- theo dõi timer: tăng tốc timer dài + biết còn việc chờ hay không
     const ST = window.setTimeout.bind(window), CT = window.clearTimeout.bind(window);
-    const SI = window.setInterval.bind(window);
+    const SI = window.setInterval.bind(window), CI = window.clearInterval.bind(window);
+    if (Number.isInteger(seed)) window.Math.random = seededRandom(seed);
     const scale = (d) => { d = Number(d) || 0; return d >= 300 ? Math.max(30, Math.floor(d / TIME_SCALE)) : d; };
     window.setTimeout = function (fn, delay, ...args) {
       if (typeof fn === "string") { const code = fn; fn = () => window.eval(code); }
@@ -3317,7 +3388,13 @@ async function loadPage(html) {
     window.setInterval = function (fn, delay, ...args) {
       state.intervals++;
       if (typeof fn === "string") { const code = fn; fn = () => window.eval(code); }
-      return SI(fn, scale(delay), ...args);
+      const id = SI(fn, scale(delay), ...args);
+      state.liveIv.set(id, ++state.ivSeq);
+      return id;
+    };
+    window.clearInterval = function (id) {
+      state.liveIv.delete(id);
+      CI(id);
     };
 
     // ---- nhớ phần tử có gắn sự kiện click (nút "tự chế": div / span / a có addEventListener)
@@ -3394,7 +3471,16 @@ async function loadPage(html) {
   const win = dom.window;
   const doc = win.document;
 
-  new win.MutationObserver(() => { state.lastMut = Date.now(); }).observe(doc, {
+  new win.MutationObserver((recs) => {
+    state.lastMut = Date.now();
+    if (!state.rec) return;
+    for (const r of recs) {
+      if (r.type === "attributes") continue;
+      let n = r.target;
+      if (n && n.nodeType === 3) n = n.parentElement;
+      if (n && n.nodeType === 1) state.touched.add(n);
+    }
+  }).observe(doc, {
     subtree: true, childList: true, attributes: true, characterData: true,
   });
 
@@ -3570,13 +3656,13 @@ function discoverFields(win, doc) {
         f.default = el.value || "";
       }
     }
-    if (!f.label) f.label = "Ô nhập " + out.filter((x) => !x.unsupported).length + 1;
+    if (!f.label) f.label = "Ô nhập " + (out.filter((x) => !x.unsupported).length + 1);
     out.push(f);
   }
   return out;
 }
 
-function discoverActions(win, doc, state, fieldEls) {
+function discoverActions(win, doc, state, fieldEls, lockedOut) {
   const cands = [];
   const seen = new Set();
   const push = (el, text) => {
@@ -3602,7 +3688,13 @@ function discoverActions(win, doc, state, fieldEls) {
   for (const c of cands) {
     n++;
     if (!c.text || isHidden(win, c.el)) continue;
-    if (c.el.disabled) continue;
+    if (c.el.disabled) {  // nút đang KHÓA (vd "Dự đoán" chỉ mở khi đủ ván): không cho bấm nhưng ghi lại để bot biết tool còn thiếu dữ liệu
+      if (lockedOut && !fieldEls.some((f) => c.el.contains(f))) {
+        const nt = norm(c.text);
+        lockedOut.push({ text: c.text.slice(0, 40), primary: PRIMARY_RE.test(nt), secondary: SECONDARY_RE.test(nt) });
+      }
+      continue;
+    }
     if (fieldEls.some((f) => c.el.contains(f))) continue; // vùng bọc cả ô nhập
     const k = norm(c.text);
     if (seenText.has(k)) continue;
@@ -3751,7 +3843,7 @@ function docOrder(a, b) {
   return a.compareDocumentPosition(b) & 4 ? -1 : 1; // 4 = b đứng sau a
 }
 
-function collectResult(win, doc, before, beforePaths, after, afterPaths, volatile, blockers) {
+function collectResult(win, doc, before, beforePaths, after, afterPaths, volatile, blockers, touched) {
   const changed = new Set();
   for (const [el, text] of after.byEl) {
     if (!text) continue;
@@ -3760,6 +3852,12 @@ function collectResult(win, doc, before, beforePaths, after, afterPaths, volatil
     } else {
       const bp = before.byPath.get(afterPaths.get(el));
       if (bp !== text) changed.add(el);
+    }
+  }
+  if (!changed.size && touched) {
+    // tool vẽ lại ĐÚNG chữ cũ (vd 2 lượt liền cùng ra "TÀI") nên không có gì khác để so: lấy phần tool vừa vẽ lại
+    for (const el of touched) {
+      if (el.isConnected && after.byEl.get(el) && !blockers.some((b) => el.contains(b))) changed.add(el);
     }
   }
   // chỉ giữ phần tử "lá" của thay đổi
@@ -3800,6 +3898,122 @@ function fallbackText(doc, snap, blockers) {
   return top.map((e) => snap.byEl.get(e));
 }
 
+
+// ------------------------------------------------------------------ TỰ ĐỌC logic: tool có cần tích đủ N ván mới dự đoán không?
+// Chỉ đọc những gì file THẬT SỰ viết, không giả định số ván. Kết quả chỉ là GỢI Ý hiện cho khách / admin — không chặn khách dùng tool.
+// Chống đọc nhầm (tool KHÔNG cần ván thì phải ra null):
+//   · điều kiện độ dài chỉ tính khi TÊN BIẾN là danh sách ván / lịch sử (hist, history, rounds, results, seq, kq...). Tên chung chung
+//     (data, list, arr, log, input...) chỉ tính khi câu báo lỗi / thông báo ngay đó cũng nói thiếu dữ liệu;
+//   · bằng chứng trong CODE (chặn dự đoán / khóa nút) nặng hơn câu chữ; hằng số chỉ tính khi tên có ROUND / HIST / VAN / PHIEN...;
+//   · "dùng 7 ván gần nhất" (cửa sổ tính), "dự đoán 3 ván tới", shift() / pop() / slice() (giới hạn trên) KHÔNG phải điều kiện tối thiểu.
+const NEED_MAX = 30;
+const NEED_UNIT = "(?:van|phien|luot|ky|ket qua|dong|md5|mau|du lieu|lan)";
+const NEED_STRONG = new Set(["hist", "history", "histories", "round", "rounds", "van", "vans", "ketqua", "kq", "result", "results",
+  "seq", "sequence", "record", "records", "phien", "session", "sessions", "sample", "samples", "queue", "buf", "buffer"]);
+const NEED_WEAK = new Set(["data", "list", "arr", "array", "items", "log", "logs", "stat", "stats", "win", "wins", "input", "rec", "game", "games"]);
+const NEED_GUARD = /(return|disabled|throw|alert|toast|chua du|chưa đủ|not enough|need|cần|thiếu|insufficient|wait)/i;
+const NEED_MSG = /(chua du|khong du|not enough|insufficient|it nhat|toi thieu|at least|need|can\s+[^\d]{0,14}\d|\d+\s*(?:van|phien|ket qua|luot|lan|mau))/;
+const NEED_CAP = /\b(shift|pop|splice|unshift|slice)\b/;
+
+function needKind(id) {
+  const s = String(id);
+  if (s.endsWith("]")) return null; // hist[i].length = độ dài 1 phần tử, không phải số ván
+  const t = s.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(/[^A-Za-z0-9]+/).filter(Boolean).map((x) => x.toLowerCase());
+  if (t.some((x) => NEED_STRONG.has(x))) return "strong";
+  if (t.some((x) => NEED_WEAK.has(x))) return "weak";
+  return null;
+}
+
+function detectNeed(doc) {
+  const scripts = Array.from(doc.querySelectorAll("script")).filter((s) => !s.src).map((s) => s.textContent || "").join("\n");
+  const body = doc.body ? doc.body.textContent || "" : "";
+  const cands = [];
+  const seen = new Set();
+  const add = (n, why, w, src) => {
+    n = parseInt(n, 10);
+    if (!(n >= 2 && n <= NEED_MAX) || seen.has(src + ":" + n)) return; // mỗi loại bằng chứng chỉ tính 1 lần / mỗi số
+    seen.add(src + ":" + n);
+    cands.push({ n, why: clean(why).slice(0, 90), w });
+  };
+  const aroundOf = (m) => scripts.slice(Math.max(0, m.index - 50), m.index + m[0].length + 90);
+  let m;
+  // (1) câu chữ: "cần ít nhất 7 ván", "đủ 7 phiên", "tối thiểu 5 kết quả"
+  const hayN = norm(scripts + "\n" + body);
+  const textRe = new RegExp("\\b(?:it nhat|toi thieu|can|tich du|min|at least|need|require[sd]?)\\s*(\\d{1,3})\\s*" + NEED_UNIT + "\\b", "g");
+  while ((m = textRe.exec(hayN))) add(m[1], m[0], 2, "text");
+  // "đủ" khác "dự" (dự đoán 5 ván tới không phải điều kiện) -> kiểm tra riêng trên chữ còn dấu
+  const hayD = (scripts + "\n" + body).normalize("NFC").toLowerCase().replace(/đ/g, "d");
+  const duRe = /\b(?:du|dủ)\s*(\d{1,3})\s*(?:ván|van|phiên|phien|lượt|luot|kỳ|ky|kết quả|ket qua|dòng|dong|md5|mẫu|mau|dữ liệu|du lieu|lần|lan)/g;
+  while ((m = duRe.exec(hayD))) add(m[1], m[0], 2, "text");
+  // (2) chặn dự đoán theo độ dài lịch sử: hist.length < 7 ... return / alert / "chưa đủ"
+  const lenRe = /([A-Za-z_$][\w$.\[\]]*)\.length\s*(<=|<)\s*(\d{1,3})\b/g;
+  while ((m = lenRe.exec(scripts))) {
+    const kind = needKind(m[1]);
+    const around = aroundOf(m);
+    if (!kind || !NEED_GUARD.test(around) || NEED_CAP.test(scripts.slice(m.index + m[0].length, m.index + m[0].length + 40))) continue;
+    if (kind === "weak" && !NEED_MSG.test(norm(around))) continue;
+    add(m[2] === "<=" ? +m[3] + 1 : +m[3], m[0], kind === "strong" ? 4 : 3, "guard");
+  }
+  // (3) khóa nút theo độ dài: btn.disabled = hist.length < 7  /  btn.disabled = !(hist.length >= 7)
+  const disRe = /\.disabled\s*=\s*(!?\s*\(?\s*)[^;\n]*?([A-Za-z_$][\w$.\[\]]*)\.length\s*(<=|<|>=|>)\s*(\d{1,3})\b/g;
+  while ((m = disRe.exec(scripts))) {
+    const kind = needKind(m[2]);
+    if (!kind) continue;
+    if (kind === "weak" && !NEED_MSG.test(norm(aroundOf(m)))) continue;
+    const neg = /!/.test(m[1]), op = m[3], n = +m[4];
+    let need = null;
+    if (!neg && op === "<") need = n;
+    else if (!neg && op === "<=") need = n + 1;
+    else if (neg && op === ">=") need = n;
+    else if (neg && op === ">") need = n + 1;
+    if (need) add(need, m[0], kind === "strong" ? 4 : 3, "dis");
+  }
+  // (4) viết ngược: if (hist.length >= 7) { predict } — chỉ tính tên biến "ván", loại cắt bớt lịch sử (shift / pop / slice)
+  const geRe = /([A-Za-z_$][\w$.\[\]]*)\.length\s*(>=|>)\s*(\d{1,3})\b/g;
+  while ((m = geRe.exec(scripts))) {
+    if (needKind(m[1]) !== "strong") continue;
+    const before = scripts.slice(Math.max(0, m.index - 24), m.index);
+    const after = scripts.slice(m.index + m[0].length, m.index + m[0].length + 60);
+    if (!/\bif\s*\(\s*!?\s*\(?\s*$/.test(before) || NEED_CAP.test(after)) continue;
+    add(m[2] === ">" ? +m[3] + 1 : +m[3], m[0], 1, "ge");
+  }
+  // (5) hằng số có tên ván / lịch sử: MIN_ROUNDS = 7, minHistory: 7, needGames = 7 (MIN_AMOUNT, MIN_LENGTH... KHÔNG tính)
+  const constRe1 = /\b(?:MIN|NEED|REQ|REQUIRED|WARM)[A-Z0-9_]*(?:ROUND|HIST|VAN|GAME|PHIEN|RESULT|SAMPLE|SEQ|KQ|RECORD|SESSION)[A-Z0-9_]*\s*[:=]\s*(\d{1,3})\b/g;
+  while ((m = constRe1.exec(scripts))) add(m[1], m[0], 3, "const");
+  const constRe2 = /\b(?:min|need|require|required|warm)[A-Za-z_]*(?:Round|Hist|Van|Game|Phien|Result|Sample|Seq|Kq|Record|Session)[A-Za-z_]*\s*[:=]\s*(\d{1,3})\b/g;
+  while ((m = constRe2.exec(scripts))) add(m[1], m[0], 3, "const");
+  if (!cands.length) return null;
+  const score = new Map();
+  for (const c of cands) score.set(c.n, (score.get(c.n) || 0) + c.w);
+  let best = null;
+  for (const [n, w] of score) if (!best || w > best.w || (w === best.w && n > best.n)) best = { n, w };
+  const top = cands.filter((c) => c.n === best.n).sort((a, b) => b.w - a.w)[0];
+  return { min: best.n, why: top ? top.why : "", others: [...score.keys()].filter((n) => n !== best.n).slice(0, 4) };
+}
+
+// tool tự báo "chưa đủ dữ liệu" (câu chữ) hoặc nút chính đang bị khóa và không còn nút nào bấm được.
+// Chỉ coi là "báo thiếu" khi câu chữ nói THIẾU thật ("chưa đủ", "cần thêm", "nhập thêm", "còn thiếu 4 ván"...). Những câu như
+// "độ tin cậy tối thiểu 60%" hoặc "không cần thêm dữ liệu" (= đủ rồi) KHÔNG tính.
+function detectWaiting(text, alerts, lockedPrimary, enabledCount) {
+  let t = norm([text].concat(alerts || []).join(" \n "));
+  t = t.replace(/\b(?:khong|ko|chang|dau|khoi|het)\s+(?:can|phai)\s+(?:them|nhap them|cho them|bo sung)[^.\n]*/g, " ");
+  const textWait = /(chua du|chua co du|chua duoc du|khong du|can them|can bo sung|nhap them|con thieu|dang thu thap|not enough|insufficient|need more|more data|more rounds)|\b(?:it nhat|toi thieu|at least)\s*\d{1,3}\s*(?:van|phien|luot|ket qua|lan|md5|mau|du lieu|games?|rounds?|results?|samples?)\b/.test(t);
+  const lockedWait = lockedPrimary && enabledCount === 0;
+  if (!textWait && !lockedWait) return null;
+  let have = null, need = null, remain = null, m;
+  m = t.match(/(\d{1,3})\s*\/\s*(\d{1,3})/);
+  if (m && +m[2] >= 2 && +m[2] <= 60 && +m[1] <= +m[2]) { have = +m[1]; need = +m[2]; }
+  if (need === null) {
+    m = t.match(/(?:it nhat|toi thieu|can|du|at least|need)\s*(\d{1,3})/);
+    if (m && +m[1] >= 2 && +m[1] <= 60) need = +m[1];
+  }
+  m = t.match(/(?:con thieu|thieu|can them|nhap them|need|more)\s*(\d{1,3})/);
+  if (m && +m[1] >= 1 && +m[1] <= 60) remain = +m[1];
+  // "locked": nút chính khóa + KHÔNG còn nút nào bấm được -> chỉ còn cách nhập thêm dữ liệu (bot tự hỏi tiếp)
+  // "text": tool tự báo thiếu — bot chỉ nhắc, vẫn cho khách xem kết quả
+  return { have, need, remain, by: lockedWait ? "locked" : "text" };
+}
+
 // ------------------------------------------------------------------ chế độ inspect / run
 function publicField(f) {
   const o = { key: f.key, label: f.label, kind: f.kind, type: f.type, placeholder: f.placeholder, default: f.default, required: f.required, options: f.options };
@@ -3812,7 +4026,8 @@ async function inspect(html) {
   const all = discoverFields(win, doc);
   const fields = all.filter((f) => !f.unsupported);
   const unsupported = all.filter((f) => f.unsupported).map((f) => f.label || "file");
-  const acts = discoverActions(win, doc, state, fields.map((f) => f.el));
+  const lockedAtOpen = [];
+  const acts = discoverActions(win, doc, state, fields.map((f) => f.el), lockedAtOpen);
   const usable = acts.filter((a) => !a.secondary);
   const primaries = usable.filter((a) => a.primary);
   let def = null;
@@ -3831,6 +4046,8 @@ async function inspect(html) {
     fields: fields.map(publicField),
     actions: acts.map((a) => ({ key: a.key, text: a.text, primary: a.primary, secondary: a.secondary })),
     defaultAction: def,
+    locked: lockedAtOpen.filter((a) => !a.secondary).slice(0, 6).map((a) => ({ text: a.text, primary: a.primary })),
+    needHint: detectNeed(doc),
     inlineScripts: scripts,
     loadedScripts: state.loadedScripts,
     skippedScripts: state.skippedScripts,
@@ -3841,8 +4058,70 @@ async function inspect(html) {
   return res;
 }
 
-async function run(html, values, actionKey) {
-  const { win, doc, state } = await loadPage(html);
+// tìm lại nút sau khi trang đã thay đổi: ưu tiên đúng cả key lẫn chữ trên nút
+function findAction(acts, key, text) {
+  const t = norm(text || "");
+  return acts.find((a) => a.key === key && (!t || norm(a.text) === t))
+    || (t && acts.find((a) => norm(a.text) === t))
+    || acts.find((a) => a.key === key);
+}
+
+function scanPage(win, doc, state, lockedOut) {
+  const fields = discoverFields(win, doc).filter((f) => !f.unsupported);
+  const acts = discoverActions(win, doc, state, fields.map((f) => f.el), lockedOut);
+  return { fields, acts };
+}
+
+function fillAll(win, fields, values) {
+  // giữ nguyên giá trị đang có với ô khách không gửi
+  for (const f of fields) {
+    if (Object.prototype.hasOwnProperty.call(values, f.key)) fillField(win, f, values[f.key]);
+  }
+}
+
+function submitForm(doc, acts) {
+  const form = doc.querySelector("form");
+  if (form && typeof form.requestSubmit === "function" && !acts.some((a) => !a.secondary)) {
+    try { form.requestSubmit(); } catch (_) { /* */ }
+  }
+}
+
+// chờ nhanh khi phát lại 1 lượt cũ: chỉ đợi những việc (timer / interval) mà lượt đó còn dang dở
+async function quickSettle(state, background, ivBefore) {
+  const cap = background ? 150 : 2000;
+  const t0 = Date.now();
+  await sleep(5);
+  while (Date.now() - t0 < cap) {
+    if (state.pending <= 0 && ![...state.liveIv.values()].some((n) => n > ivBefore)) break;
+    await sleep(15);
+  }
+}
+
+// phát lại 1 lượt khách đã làm trong phiên này (điền ô + bấm nút)
+async function replayStep(win, doc, state, step, background) {
+  let iv = state.ivSeq;
+  const filled = scanPage(win, doc, state);
+  fillAll(win, filled.fields, step.values || {});
+  await quickSettle(state, background, iv);
+  const { acts } = scanPage(win, doc, state);
+  iv = state.ivSeq;
+  if (step.action) {
+    const a = findAction(acts, step.action, step.text);
+    if (a) a.el.click();
+    else state.replayMiss = (state.replayMiss || 0) + 1;
+  } else {
+    submitForm(doc, acts);
+  }
+  await quickSettle(state, background, iv);
+}
+
+async function run(html, values, actionKey, opts) {
+  const { history, seed, actionText } = opts || {};
+  const { win, doc, state } = await loadPage(html, seed);
+  const past = Array.isArray(history) ? history : [];
+  const background = state.pending > 0; // trang có vòng timer chạy nền sẵn từ lúc mở
+  for (const step of past) await replayStep(win, doc, state, step, background);
+  if (past.length) await settle(state, 1000);
   const all = discoverFields(win, doc);
   const fields = all.filter((f) => !f.unsupported);
   const acts = discoverActions(win, doc, state, fields.map((f) => f.el));
@@ -3862,28 +4141,27 @@ async function run(html, values, actionKey) {
   const beforePaths = pathMap(doc);
   state.alerts.length = 0;
 
-  // điền dữ liệu (giữ nguyên giá trị mặc định với ô khách không gửi)
-  for (const f of fields) {
-    if (Object.prototype.hasOwnProperty.call(values, f.key)) fillField(win, f, values[f.key]);
-  }
+  // điền dữ liệu của lượt này
+  state.touched = new Set();
+  state.rec = true;
+  fillAll(win, fields, values);
   await settle(state, 2500); // một số tool tính ngay khi gõ
 
   let target = null;
   if (actionKey) {
-    const a = acts.find((x) => x.key === actionKey);
-    if (!a) return { ok: false, error: "Không tìm thấy nút '" + actionKey + "' trong tool." };
+    const a = findAction(scanPage(win, doc, state).acts, actionKey, actionText);
+    if (!a) return { ok: false, error: "Nút '" + (actionText || actionKey) + "' hiện không bấm được trong tool." };
     target = a.el;
   }
   const preClick = snapshot(win, doc, skip);
+  if (target) state.touched.clear(); // có nút bấm: chỉ quan tâm phần tool vẽ lại SAU khi bấm
   if (target) {
     target.click();
   } else {
-    const form = doc.querySelector("form");
-    if (form && typeof form.requestSubmit === "function" && !acts.some((a) => !a.secondary)) {
-      try { form.requestSubmit(); } catch (_) { /* */ }
-    }
+    submitForm(doc, acts);
   }
   const finished = await settle(state, RUN_TIMEOUT);
+  state.rec = false;
 
   const after = snapshot(win, doc, skip);
   const afterPaths = pathMap(doc);
@@ -3891,10 +4169,10 @@ async function run(html, values, actionKey) {
   // lấy các thay đổi so với lúc mới nạp nếu không có nút để bấm
   const base = target ? preClick : before;
   const basePaths = target ? pathMap(doc) : beforePaths;
-  let blocks = collectResult(win, doc, base, target ? afterPaths : beforePaths, after, afterPaths, volatile, blockers);
+  let blocks = collectResult(win, doc, base, target ? afterPaths : beforePaths, after, afterPaths, volatile, blockers, state.touched);
   let fallback = false;
   if (!blocks.length) {
-    blocks = collectResult(win, doc, before, beforePaths, after, afterPaths, volatile, blockers);
+    blocks = collectResult(win, doc, before, beforePaths, after, afterPaths, volatile, blockers, state.touched);
   }
   if (!blocks.length && !state.alerts.length) {
     fallback = true;
@@ -3903,9 +4181,17 @@ async function run(html, values, actionKey) {
   // "Tổng:" xuống dòng rồi mới tới giá trị -> gộp lại thành "Tổng: 15" cho gọn
   let text = blocks.join("\n\n").trim().replace(/(^|\n)([^\n]{1,40}[:：])\n(?=[^\n])/g, "$1$2 ");
   if (text.length > RESULT_MAX) text = text.slice(0, RESULT_MAX - 1) + "…";
+  const lockedNow = [];
+  const nowActs = scanPage(win, doc, state, lockedNow).acts.filter((a) => !a.secondary);
+  const lockedPrimary = lockedNow.some((a) => a.primary && !a.secondary);
   const res = {
     ok: true,
     text,
+    // nút đang bấm được SAU lượt này (nút bị khóa tới khi đủ dữ liệu được báo riêng ở "locked" / "waiting")
+    actions: nowActs.slice(0, 10).map((a) => ({ key: a.key, text: a.text, primary: a.primary })),
+    locked: lockedNow.filter((a) => !a.secondary).slice(0, 5).map((a) => ({ text: a.text, primary: a.primary })),
+    waiting: detectWaiting(text, state.alerts, lockedPrimary, nowActs.length),
+    replayMiss: state.replayMiss || 0,
     alerts: state.alerts.slice(0, 5),
     fallback,
     timedOut: !finished,
@@ -3944,7 +4230,10 @@ process.on("uncaughtException", (e) => { errors.push(String((e && e.message) || 
   try {
     const html = String(req.html || "");
     if (req.mode === "inspect") return out(await inspect(html));
-    if (req.mode === "run") return out(await run(html, req.values || {}, req.action || null));
+    if (req.mode === "run") {
+      const opts = { history: req.history, seed: req.seed, actionText: req.actionText };
+      return out(await run(html, req.values || {}, req.action || null, opts));
+    }
     return out({ ok: false, error: "mode không hợp lệ" });
   } catch (e) {
     return out({ ok: false, error: String((e && e.message) || e).slice(0, 400) });
@@ -3983,6 +4272,14 @@ def tool_summary(sc):
         lines.append(f"   … và {len(fields) - 12} ô nữa")
     use = [a for a in acts if not a.get("secondary")]
     lines.append("🔘 Nút chạy: " + (", ".join(f"<b>{esc(a['text'])}</b>" for a in use[:6]) if use else "<i>không có — tool tự tính khi nhập</i>"))
+    nh = sc.get("needHint") or {}
+    if nh.get("min"):
+        lines.append(f"📐 Logic file: cần tích <b>≥ {int(nh['min'])}</b> ván mới dự đoán · <i>{esc(_short(nh.get('why'), 60))}</i>")
+    else:
+        lines.append("📐 Không thấy điều kiện tích đủ ván trong logic file → bot cho dự đoán ngay; nếu tool tự báo thiếu dữ liệu, bot sẽ nhắc khách nhập tiếp.")
+    lk = [a for a in (sc.get("locked") or []) if a.get("text")]
+    if lk:
+        lines.append("🔒 Nút đang khóa lúc mở: " + ", ".join(f"<b>{esc(a['text'])}</b>" for a in lk[:4]) + " <i>(tool mở khóa khi đủ dữ liệu)</i>")
     for n in (sc.get("notes") or [])[:3]:
         lines.append("⚠️ " + esc(_short(n, 140)))
     for e in (sc.get("errors") or [])[:2]:
@@ -4126,7 +4423,7 @@ async def tool_file_received(ctx, user, st, doc):
     if not res.get("ok"):
         await edit_or_send(ctx.bot, chat, mid, f"{prompt_of(st)}\n\n⚠️ <b>Không đọc được file:</b> {esc(_short(res.get('error'), 300))}", kb_back)
         return
-    sc = {k: res.get(k) for k in ("fields", "actions", "defaultAction", "title", "notes", "errors")}
+    sc = {k: res.get(k) for k in ("fields", "actions", "defaultAction", "title", "notes", "errors", "locked", "needHint")}
     sc["fields"] = sc["fields"] or []
     sc["actions"] = sc["actions"] or []
     if not sc["fields"] and not sc["actions"]:  # không có gì để khách nhập / bấm -> không dùng được
@@ -4162,6 +4459,61 @@ async def tool_file_received(ctx, user, st, doc):
 # Luồng: chọn tool -> bot hỏi lần lượt từng ô nhập mà file HTML có (tên ô lấy từ nhãn trong HTML) -> chạy chính
 # JavaScript của file (tool_runner.js) -> trả phần kết quả hiện ra trên trang. Dữ liệu đang nhập nằm trong
 # ctx.user_data["toolrun"]; tin nhắn khách gõ được route vào tool_text_in qua ctx.user_data["await"] (type tool_in).
+# PHIÊN DÙNG TOOL: các lượt đã làm (ses["hist"]) được giữ khi khách còn ở trong tool và phát lại mỗi lần chạy,
+# nhờ vậy tool cần tích nhiều ván mới dự đoán được (số ván do bot tự đọc từ logic file, không giả định). Bấm Quay lại / Trang chủ / nút khác / /start là XÓA SẠCH.
+# Dữ liệu chỉ nằm trong RAM, không ghi xuống database.
+
+TOOL_SESSION_CALLBACKS = ("tlv:", "tlk:", "tla:", "tlp", "tlg", "tlm")  # nút bấm TRONG phiên dùng tool
+
+
+def tool_drop(ctx):
+    """Xóa toàn bộ dữ liệu của phiên dùng tool đang mở."""
+    ctx.user_data.pop("toolrun", None)
+
+
+def tool_acts(t, ses):
+    """Các nút chạy đang dùng được: sau lượt gần nhất (nếu có), không thì theo file lúc mới mở."""
+    if ses.get("acts") is not None:
+        return ses["acts"]
+    return [a for a in tool_schema(t).get("actions") or [] if not a.get("secondary")]
+
+
+def tool_act_rows(acts):
+    btns = [B(f"▶️ {_short(a['text'], 30)}", callback_data=f"tla:{k}") for k, a in enumerate(acts)]
+    return [btns[j:j + 2] for j in range(0, len(btns), 2)]
+
+
+def tool_need_hint(t):
+    """Số ván tối thiểu bot ĐỌC ĐƯỢC từ logic file (None = không thấy điều kiện tích ván)."""
+    try:
+        n = int(((tool_schema(t).get("needHint") or {}).get("min")) or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return n if 2 <= n <= TOOL_NEED_MAX else None
+
+
+def tool_wait_note(t, ses):
+    """Dòng nhắc khi tool chưa đủ dữ liệu để dự đoán (lấy số ván từ chính tool, không thì từ logic file)."""
+    w = ses.get("wait")
+    if not w:
+        return ""
+    n = len(ses.get("hist") or [])
+    need = w.get("need") or tool_need_hint(t)
+    have = w.get("have")
+    if need and have is not None:
+        prog = f"đã có <b>{have}/{need}</b>"
+    elif need:
+        prog = f"đã nhập <b>{n}</b> lượt · cần khoảng <b>{need}</b>"
+    elif w.get("remain"):
+        prog = f"còn thiếu <b>{w['remain']}</b>"
+    else:
+        prog = f"đã nhập <b>{n}</b> lượt"
+    return f"⏳ <b>Tool chưa đủ dữ liệu để dự đoán</b> ({prog}). Nhập tiếp, đủ là tool tự dự đoán."
+
+
+def tool_hist_line(ses):
+    n = len(ses.get("hist") or [])
+    return f"🧮 Đang giữ <b>{n}</b> lượt · <i>quay lại / thoát tool là xóa hết</i>" if n else ""
 
 
 def tool_session(ctx):
@@ -4185,6 +4537,8 @@ def tool_step_view(t, ses, note=""):
     fields = sc.get("fields") or []
     i = ses["i"]
     head = f"🧰 <b>{esc(t['name'])}</b>\n{LINE}\n"
+    if ses.get("hist"):
+        head += tool_hist_line(ses) + "\n\n"
     nav = [B("⬅️ Share Tool", callback_data=f"tls:{ses['page']}"), B("🏠 Trang chủ", callback_data="home")]
     done = [
         f"✔️ {esc(_short(f.get('label'), 24))}: <code>{_val_short(ses.get('disp', {}).get(f['key'], ses['vals'][f['key']]), 30)}</code>"
@@ -4192,9 +4546,7 @@ def tool_step_view(t, ses, note=""):
     ]
     done_txt = ("\n".join(done[-6:]) + "\n\n") if done else ""
     if i >= len(fields):  # hết ô nhập -> chọn nút để chạy
-        acts = [a for a in sc.get("actions") or [] if not a.get("secondary")]
-        pri = [a for a in acts if a.get("primary")] or acts
-        rows = [[B(f"▶️ {_short(a['text'], 30)}", callback_data=f"tla:{sc['actions'].index(a)}")] for a in pri]
+        rows = tool_act_rows(tool_acts(t, ses))
         if fields:
             rows.append([B("◀️ Sửa bước trước", callback_data="tlp")])
         rows.append(nav)
@@ -4264,21 +4616,27 @@ async def tool_begin(q, ctx, t, page):
     ses = {
         "tid": t["id"], "ver": t["updated"], "page": page, "vals": {}, "i": 0, "act": None,
         "chat": q.message.chat_id, "msg": q.message.message_id, "busy": False,
+        "hist": [], "acts": None, "wait": None, "seed": secrets.randbits(31),  # phiên mới = dữ liệu trống
     }
     ctx.user_data["toolrun"] = ses
-    await tool_advance(ctx, ses, t, q.from_user.id, q)
+    need = tool_need_hint(t)
+    note = (f"ℹ️ Theo logic trong file, tool cần tích khoảng <b>{need}</b> ván rồi mới dự đoán. "
+            f"Bot sẽ hỏi lần lượt, đủ dữ liệu là tự dự đoán.") if need else ""
+    await tool_advance(ctx, ses, t, q.from_user.id, q, note)
 
 
 async def tool_advance(ctx, ses, t, uid, q=None, note=""):
-    """Còn ô nhập -> hỏi tiếp. Hết ô: có đúng 1 nút (hoặc tool tự tính) -> chạy luôn; nhiều nút -> hỏi chọn."""
-    sc = tool_schema(t)
-    if ses["i"] < len(sc.get("fields") or []):
+    """Còn ô nhập -> hỏi tiếp. Hết ô: đang nhập tiếp -> bấm lại nút của lượt trước; có tối đa 1 nút -> chạy luôn;
+    nhiều nút -> hỏi chọn."""
+    if ses["i"] < len(tool_schema(t).get("fields") or []):
         return await tool_render(ctx, ses, t, q, note)
-    acts = [a for a in sc.get("actions") or [] if not a.get("secondary")]
-    if sc.get("defaultAction"):
-        return await tool_run(ctx, ses, t, uid, sc["defaultAction"], q)
-    if not acts:
-        return await tool_run(ctx, ses, t, uid, None, q)
+    acts = tool_acts(t, ses)
+    if ses["hist"]:
+        last = ses["hist"][-1]["action"]
+        if last is None or any(a["key"] == last for a in acts):
+            return await tool_run(ctx, ses, t, uid, last, q)
+    if len(acts) <= 1:
+        return await tool_run(ctx, ses, t, uid, acts[0]["key"] if acts else None, q)
     ctx.user_data.pop("await", None)
     await tool_render(ctx, ses, t, q, note)
 
@@ -4294,20 +4652,29 @@ def tool_result_view(t, ses, res, uid):
     else:
         text = (res.get("text") or "").strip()
         if text:
-            body.append("📊 <b>KẾT QUẢ</b>\n" + esc(text[:3600]))
+            body.append("📊 <b>KẾT QUẢ</b>\n" + esc(text[:3500]))
         for a in res.get("alerts") or []:
             body.append("💬 Tool báo: " + esc(_short(a, 300)))
         if not text and not res.get("alerts"):
-            body.append("⚠️ Tool không trả về kết quả. Hãy kiểm tra lại dữ liệu đã nhập rồi thử lại.")
+            body.append("⚠️ Tool chưa trả về kết quả. Hãy nhập tiếp hoặc kiểm tra lại dữ liệu.")
         if res.get("timedOut"):
             body.append("<i>⏱ Tool xử lý hơi lâu, kết quả có thể chưa đầy đủ.</i>")
         errs = res.get("errors") or []
         if errs and is_admin(uid):  # lỗi script trong file HTML: chỉ admin thấy để sửa file
             body.append("🛠 <i>Lỗi script (chỉ admin thấy):</i> <code>" + esc(_short(" | ".join(errs[:3]), 300)) + "</code>")
-    acts = [a for a in sc.get("actions") or [] if not a.get("secondary")]
-    rows = [[B("🔄 Chạy lại", callback_data="tlg"), B("✍️ Nhập mới", callback_data=f"tl:{t['id']}:{ses['page']}")]]
-    if len(acts) > 1:
-        rows.append([B("▶️ Chạy nút khác", callback_data="tlc")])
+    if res.get("ok") and ses.get("wait"):
+        body.append(tool_wait_note(t, ses))
+    if res.get("ok") and res.get("replayMiss") and is_admin(uid):  # nút ở lượt cũ bị khóa / đổi tên -> dữ liệu tích ván có thể thiếu
+        body.append(f"🛠 <i>Chỉ admin thấy: {int(res['replayMiss'])} lượt cũ không phát lại được (nút bị khóa hoặc đổi tên) — dữ liệu tích ván có thể thiếu.</i>")
+    if ses.get("hist"):
+        body.append(tool_hist_line(ses))
+    fields = sc.get("fields") or []
+    acts = tool_acts(t, ses)
+    rows = [[B("➕ Nhập tiếp", callback_data="tlm")]] if fields else []
+    rows += tool_act_rows(acts)
+    if not fields and not acts:
+        rows.append([B("🔄 Chạy lại", callback_data="tlg")])
+    rows.append([B("🗑 Xóa dữ liệu, làm lại", callback_data=f"tl:{t['id']}:{ses['page']}")])
     rows.append([B("⬅️ Share Tool", callback_data=f"tls:{ses['page']}"), B("🏠 Trang chủ", callback_data="home")])
     return head + "\n\n".join(body), K(rows)
 
@@ -4316,7 +4683,12 @@ async def tool_run(ctx, ses, t, uid, action, q=None):
     """Chạy tool bằng dữ liệu khách đã nhập và hiện kết quả."""
     if ses.get("busy"):
         return "⏳ Tool đang chạy, vui lòng đợi."
-    ses["busy"], ses["act"] = True, action
+    if len(ses["hist"]) >= TOOL_HIST_MAX:
+        return f"Đã đủ {TOOL_HIST_MAX} lượt. Bấm “Xóa dữ liệu, làm lại” để bắt đầu lại."
+    atext = next((a["text"] for a in tool_acts(t, ses) if a["key"] == action), None)
+    if atext is None and ses["hist"] and ses["hist"][-1]["action"] == action:
+        atext = ses["hist"][-1]["text"]
+    ses["busy"] = True
     ctx.user_data.pop("await", None)
     try:
         wait = TOOL_COOLDOWN - (time.time() - _tool_last.get(uid, 0))
@@ -4330,8 +4702,17 @@ async def tool_run(ctx, ses, t, uid, action, q=None):
             m = await edit_or_send(ctx.bot, ses["chat"], ses["msg"], wait_txt, None)
         if m is not None and getattr(m, "message_id", None):
             ses["msg"] = m.message_id
-        res = await tool_node({"mode": "run", "html": t["html"] or "", "values": ses["vals"], "action": action}, TOOL_TIMEOUT)
+        req = {
+            "mode": "run", "html": t["html"] or "", "values": ses["vals"], "action": action, "actionText": atext,
+            "history": ses["hist"], "seed": ses["seed"],
+        }
+        res = await tool_node(req, TOOL_TIMEOUT + len(ses["hist"]) // 2)
         if res.get("ok"):
+            ses["hist"].append({"values": dict(ses["vals"]), "action": action, "text": atext})
+            if isinstance(res.get("actions"), list):  # runner riêng (TOOL_RUNNER) không trả -> giữ nút theo file
+                ses["acts"] = res["actions"]
+            w = res.get("waiting")
+            ses["wait"] = w if isinstance(w, dict) else None
             now = int(time.time())  # tính 1 lượt dùng
             db.execute(
                 "INSERT INTO share_tool_dl(tool_id,user_id,cnt,first_at,last_at) VALUES(?,?,1,?,?) "
@@ -4340,6 +4721,14 @@ async def tool_run(ctx, ses, t, uid, action, q=None):
             )
         elif res.get("infra"):
             log.error("Share Tool #%s không chạy được: %s", t["id"], res.get("error"))
+        fields = tool_schema(t).get("fields") or []
+        if res.get("ok") and ses.get("wait") and ses["wait"].get("by") == "locked" and fields:
+            # nút chính đang khóa, không còn nút nào bấm được => tool chỉ còn thiếu dữ liệu: hỏi luôn lượt nhập kế tiếp
+            ses["i"], ses["vals"], ses["disp"] = 0, {}, {}
+            shown = (res.get("text") or "").strip()
+            note = tool_wait_note(t, ses) + (f"\n\n📊 {esc(_short(shown, 600))}" if shown else "")
+            await tool_render(ctx, ses, t, None, note)
+            return
         text, kb = tool_result_view(t, ses, res, uid)
         m = await edit_or_send(ctx.bot, ses["chat"], ses["msg"], text, kb)
         if m is not None and getattr(m, "message_id", None):
@@ -4349,12 +4738,14 @@ async def tool_run(ctx, ses, t, uid, action, q=None):
 
 
 async def tool_cb(q, ctx, data, user):
-    """Các nút trong lúc dùng tool: chọn giá trị (tlv) · giữ mặc định (tlk) · bước trước (tlp) · chọn nút chạy (tla) · chạy lại (tlg) · chọn nút khác (tlc)."""
+    """Các nút trong lúc dùng tool: chọn giá trị (tlv) · giữ mặc định (tlk) · bước trước (tlp) · bấm nút của tool (tla) · chạy lại (tlg) · nhập tiếp lượt mới (tlm)."""
     uid = user["id"]
     ses, t = tool_session(ctx)
     if not ses:
         await show(q, ctx, *tools_screen(0))
         return "Phiên dùng tool đã hết hạn, hãy chọn lại tool."
+    if q.message.message_id != ses["msg"]:  # nút trên tin cũ: không cho đụng vào dữ liệu phiên mới
+        return "Nút này thuộc phiên cũ (dữ liệu đã xóa). Hãy dùng tin nhắn mới nhất."
     if ses.get("busy"):
         return "⏳ Tool đang chạy, vui lòng đợi."
     ses["chat"], ses["msg"] = q.message.chat_id, q.message.message_id
@@ -4365,14 +4756,13 @@ async def tool_cb(q, ctx, data, user):
     if cmd == "tlp":
         ses["i"] = max(0, min(ses["i"], len(fields)) - 1)
         return await tool_advance(ctx, ses, t, uid, q)
-    if cmd == "tlc":  # chạy nút khác với cùng dữ liệu
-        ses["i"] = len(fields)
-        ctx.user_data.pop("await", None)
+    if cmd == "tlm":  # nhập lượt mới, GIỮ các lượt đã nhập
+        ses["i"], ses["vals"], ses["disp"] = 0, {}, {}
         return await tool_render(ctx, ses, t, q)
-    if cmd == "tlg":  # chạy lại bằng dữ liệu cũ
-        return await tool_run(ctx, ses, t, uid, ses.get("act"), q)
+    if cmd == "tlg":  # tool không có nút: chạy thêm 1 lượt
+        return await tool_run(ctx, ses, t, uid, None, q)
     if cmd == "tla":
-        acts = sc.get("actions") or []
+        acts = tool_acts(t, ses)
         if len(p) < 2 or not p[1].isdigit() or int(p[1]) >= len(acts):
             return
         return await tool_run(ctx, ses, t, uid, acts[int(p[1])]["key"], q)
@@ -4438,7 +4828,7 @@ def fb_clip(text):
     return text if len(text) <= FB_MAX else text[: FB_MAX - 1] + "…"
 
 
-async def fb_preview(ctx, user, chat, prompt_mid, photos, text, game=None):
+async def fb_preview(ctx, user, chat, prompt_mid, photos, text, game=None, tool=None):
     """Gửi tin XÁC NHẬN (ảnh + nội dung + nút Xác nhận / Hủy), thay thế tin nhắc nhập.
     photos = [{"id": file_id, "doc": True/False}, ...]. 1 ảnh: ảnh + chú thích + nút như cũ.
     Nhiều ảnh: gửi album trước, rồi 1 tin chữ (nội dung + nút) ngay dưới album (album Telegram không gắn được nút).
@@ -4452,13 +4842,14 @@ async def fb_preview(ctx, user, chat, prompt_mid, photos, text, game=None):
     with tx() as c:
         c.execute("UPDATE feedback SET status='canceled' WHERE user_id=? AND status='draft'", (user["id"],))
         fid = c.execute(
-            "INSERT INTO feedback(user_id,text,at,photo_id,photos,status,game) VALUES(?,?,?,?,?,?,?)",
-            (user["id"], text, int(time.time()), photos[0]["id"], json.dumps([p["id"] for p in photos]), "draft", game),
+            "INSERT INTO feedback(user_id,text,at,photo_id,photos,status,game,tool) VALUES(?,?,?,?,?,?,?,?)",
+            (user["id"], text, int(time.time()), photos[0]["id"], json.dumps([p["id"] for p in photos]), "draft", game, tool),
         ).lastrowid
     gm = db.execute("SELECT name FROM games WHERE code=?", (game,)).fetchone() if game else None
     cap = (
         f"📝 <b>XÁC NHẬN FEEDBACK</b>\n{LINE}\n"
         + (f"🎮 Game: <b>{esc(gm['name'])}</b>\n" if gm else "")
+        + (f"🧰 Tool Free: <b>{esc(tool)}</b>\n" if tool else "")
         + (f"🖼 Số ảnh: <b>{len(photos)}</b>\n" if len(photos) > 1 else "")
         + f"{esc(text)}\n{LINE}\n"
         f"ℹ️ Feedback sẽ được gửi cho admin duyệt. Nếu được duyệt sẽ <b>đăng công khai lên box</b>.\n"
@@ -4608,7 +4999,7 @@ async def fb_photos_ready(ctx, user, st, gen):
         return
     try:
         if st.get("caption"):
-            await fb_preview(ctx, user, chat, mid, photos, st["caption"], st.get("game"))
+            await fb_preview(ctx, user, chat, mid, photos, st["caption"], st.get("game"), st.get("tool"))
         else:  # chưa có nội dung -> xin nội dung (vẫn cho gửi thêm ảnh)
             st["type"] = "fb_text"
             warn = f"\n\n⚠️ Tối đa {FB_PHOTOS_MAX} ảnh, các ảnh dư đã bị bỏ qua." if st.pop("over", False) else ""
@@ -4638,6 +5029,8 @@ def fb_card(fb):
     uname = f" (@{esc(u['username'])})" if u and u["username"] else ""
     gm = db.execute("SELECT name FROM games WHERE code=?", (fb["game"],)).fetchone() if fb["game"] else None
     game_txt = f"🎮 Game: <b>{esc(gm['name'])}</b>\n" if gm else ""
+    if fb["tool"]:
+        game_txt = f"🧰 Tool Free: <b>{esc(fb['tool'])}</b>\n"
     return (
         f"💬 <b>FEEDBACK #{fb['id']}</b>\n{LINE}\n"
         f"👤 <b>{esc(u['name'] if u else '?')}</b>{uname}\n🆔 <code>{fb['user_id']}</code>\n{game_txt}\n"
@@ -4689,7 +5082,11 @@ def clip_to(text, room):
 def fb_footer(bot_user, fb):
     """Phần thêm dưới bài feedback đã duyệt: 'Mua key tại @bot' + link game khách đã chọn (link chỉnh ở panel sunviw)."""
     lines = []
-    if bot_user:
+    if fb["tool"]:  # feedback Tool Free: ghi tên tool + nơi dùng
+        lines.append(f"🧰 Tool Free: <b>{esc(fb['tool'])}</b>")
+        if bot_user:
+            lines.append(f"🤖 Dùng tool free tại @{esc(bot_user)}")
+    elif bot_user:
         lines.append(f"🛒 Mua key tại @{esc(bot_user)}")
     link = game_link(fb["game"]) if fb["game"] else ""
     if link:
@@ -4705,7 +5102,8 @@ async def post_feedback_to_box(bot, fb):
     if FEEDBACK_CHAT is None:
         return "Chưa cấu hình FEEDBACK_CHAT_ID (config.env hoặc panel sunviw → Bot Tele) nên chưa đăng được lên box."
     u = reload_user(fb["user_id"])
-    head = f"⭐ <b>FEEDBACK KHÁCH HÀNG</b>\n{LINE}\n👤 <b>{esc(mask_name(u['name'] if u else ''))}</b>\n\n"
+    title = "FEEDBACK TOOL FREE" if fb["tool"] else "FEEDBACK KHÁCH HÀNG"
+    head = f"⭐ <b>{title}</b>\n{LINE}\n👤 <b>{esc(mask_name(u['name'] if u else ''))}</b>\n\n"
     footer = fb_footer(await bot_username(bot), fb)
     room = max(80, 1024 - len(head) - len(footer) - 4)  # chú thích ảnh Telegram tối đa 1024 ký tự
     cap = head + esc(clip_to(fb["text"] or "", room)) + footer
@@ -6548,6 +6946,7 @@ async def admin_route(q, ctx, data, uid):
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("await", None)
+    tool_drop(ctx)
     u = get_user(update.effective_user)
     await safe_delete(update.message)
     if u["banned"] and not is_admin(u["id"]):  # tài khoản bị admin chính khóa
@@ -6642,6 +7041,7 @@ def perm_only(perm, fn):
 async def cmd_admin(update, ctx):
     ctx.user_data.pop("wiz", None)
     ctx.user_data.pop("await", None)
+    tool_drop(ctx)
     text, kb = admin_panel(update.effective_user.id)
     await update.message.reply_text(text, reply_markup=kb)
 
