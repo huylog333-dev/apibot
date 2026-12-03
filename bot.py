@@ -129,7 +129,7 @@ TOOL_HTML_MAX = 3 * 1024 * 1024  # dung lượng file HTML tối đa
 TOOL_FIELD_MAX = 3500  # số ký tự tối đa khách nhập vào 1 ô
 TOOL_OPT_MAX = 40  # số lựa chọn tối đa hiện thành nút cho 1 ô chọn
 TOOL_COOLDOWN = 1  # giây tối thiểu giữa 2 lần chạy tool của cùng 1 khách
-TOOL_HIST_MAX = 60  # số lượt tối đa được giữ trong 1 phiên dùng tool; số ván tối thiểu của từng tool do bot TỰ ĐỌC từ logic file HTML (detectNeed), không cố định
+TOOL_HIST_MAX = 60  # số lượt tối đa giữ trong 1 phiên dùng tool (mỗi ván = 1 lượt dự đoán + 1 lượt đúng/sai; quá thì bỏ ván CŨ NHẤT); số ván tối thiểu của từng tool do bot TỰ ĐỌC từ logic file HTML (detectNeed), không cố định
 TOOL_NEED_MAX = 30  # số ván tối thiểu lớn nhất bot còn tin là "điều kiện tích ván" khi đọc logic (lớn hơn = coi là hằng số khác, vd độ dài MD5)
 TOOL_TIMEOUT = 30  # quá số giây này tool bị dừng
 TOOL_PARALLEL = 2  # số tool chạy cùng lúc tối đa (tránh quá tải server)
@@ -296,6 +296,9 @@ CREATE TABLE IF NOT EXISTS share_tools(
 CREATE TABLE IF NOT EXISTS share_tool_dl(
     tool_id INTEGER NOT NULL, user_id INTEGER NOT NULL, cnt INTEGER NOT NULL DEFAULT 1,
     first_at INTEGER, last_at INTEGER, PRIMARY KEY(tool_id, user_id));
+CREATE TABLE IF NOT EXISTS tool_ses(
+    user_id INTEGER NOT NULL, tool_id INTEGER NOT NULL, ver INTEGER, seed INTEGER, hist TEXT, meta TEXT, updated INTEGER,
+    PRIMARY KEY(user_id, tool_id));
 """
 )
 
@@ -2340,8 +2343,8 @@ async def route(q, ctx, data):
     if user["banned"] and not is_admin(uid):  # tài khoản bị admin chính khóa
         return "⛔ Tài khoản của bạn đã bị khóa. Vui lòng liên hệ CSKH."
 
-    if not data.startswith(TOOL_SESSION_CALLBACKS):  # bấm Quay lại / Trang chủ / mục khác -> xóa dữ liệu tool
-        tool_drop(ctx)
+    if not data.startswith(TOOL_SESSION_CALLBACKS):  # THOÁT tool (Share Tool / Trang chủ / mục khác) -> xóa dữ liệu; "tl:" = vào tool nên giữ bản đã lưu
+        tool_drop(ctx, uid, keep_saved=data.startswith("tl:"))
 
     if data == "home":
         await refresh_keys(uid, timeout=3)
@@ -4456,19 +4459,87 @@ async def tool_file_received(ctx, user, st, doc):
 
 
 # ============================== SHARE TOOL: KHÁCH DÙNG TOOL HTML NGAY TRONG BOT ==============================
-# Luồng: chọn tool -> bot hỏi lần lượt từng ô nhập mà file HTML có (tên ô lấy từ nhãn trong HTML) -> chạy chính
-# JavaScript của file (tool_runner.js) -> trả phần kết quả hiện ra trên trang. Dữ liệu đang nhập nằm trong
-# ctx.user_data["toolrun"]; tin nhắn khách gõ được route vào tool_text_in qua ctx.user_data["await"] (type tool_in).
-# PHIÊN DÙNG TOOL: các lượt đã làm (ses["hist"]) được giữ khi khách còn ở trong tool và phát lại mỗi lần chạy,
-# nhờ vậy tool cần tích nhiều ván mới dự đoán được (số ván do bot tự đọc từ logic file, không giả định). Bấm Quay lại / Trang chủ / nút khác / /start là XÓA SẠCH.
-# Dữ liệu chỉ nằm trong RAM, không ghi xuống database.
+# Luồng: chọn tool -> MÀN NHẬP (phiên + MD5; gửi cả 2 trong 1 tin cũng được) -> bot chạy chính JavaScript của file
+# (tool_runner.js) và CHỈ hiện phần dự đoán -> nếu tool có nút Đúng / Sai: khách bấm, bot lưu ván đó rồi TỰ quay về màn nhập
+# để làm ván mới (không có nút Đúng / Sai thì bấm "Nhập ván tiếp"). Dữ liệu nhập tay nằm trong ctx.user_data["toolrun"];
+# tin nhắn khách gõ được route vào tool_text_in qua ctx.user_data["await"] (type tool_in).
+# PHIÊN DÙNG TOOL: các lượt đã làm (ses["hist"]) được phát lại mỗi lần chạy, nhờ vậy tool tích đủ ván mới dự đoán được
+# (số ván do bot tự đọc từ logic file). Dữ liệu được LƯU vào bảng tool_ses sau mỗi lượt (sống qua cả lúc bot khởi động lại)
+# và CHỈ bị XÓA khi khách thoát tool (Share Tool / Trang chủ / mục khác / /start) -> quay về trang nạp tiền / mua key.
 
 TOOL_SESSION_CALLBACKS = ("tlv:", "tlk:", "tla:", "tlp", "tlg", "tlm")  # nút bấm TRONG phiên dùng tool
 
 
-def tool_drop(ctx):
-    """Xóa toàn bộ dữ liệu của phiên dùng tool đang mở."""
+def tool_drop(ctx, uid=None, keep_saved=False):
+    """Khách THOÁT tool: xóa dữ liệu phiên trong RAM và (trừ khi keep_saved) cả bản đã lưu trong database của khách này."""
     ctx.user_data.pop("toolrun", None)
+    if uid and not keep_saved:
+        try:
+            db.execute("DELETE FROM tool_ses WHERE user_id=?", (uid,))
+        except sqlite3.Error:
+            log.exception("Không xóa được dữ liệu tool đã lưu của %s", uid)
+
+
+def tool_ses_save(uid, ses):
+    """Lưu các ván khách đã nhập (kèm đúng / sai) sau mỗi lượt chạy, để tool dự đoán tiếp kể cả khi bot khởi động lại."""
+    meta = {
+        "ok": int((ses.get("tally") or {}).get("ok", 0)), "bad": int((ses.get("tally") or {}).get("bad", 0)),
+        "rounds": int(ses.get("rounds") or 0), "main": ses.get("main"),
+    }
+    try:
+        db.execute(
+            "INSERT INTO tool_ses(user_id,tool_id,ver,seed,hist,meta,updated) VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(user_id,tool_id) DO UPDATE SET ver=excluded.ver, seed=excluded.seed, hist=excluded.hist, "
+            "meta=excluded.meta, updated=excluded.updated",
+            (uid, ses["tid"], ses["ver"], ses["seed"], json.dumps(ses["hist"], ensure_ascii=False), json.dumps(meta), int(time.time())),
+        )
+    except sqlite3.Error:
+        log.exception("Không lưu được dữ liệu tool của %s", uid)
+
+
+def tool_ses_load(uid, t):
+    """Dữ liệu đã lưu của khách cho đúng tool này (None nếu chưa có / admin đã thay file HTML mới)."""
+    try:
+        db.execute("DELETE FROM tool_ses WHERE user_id=? AND tool_id!=?", (uid, t["id"]))  # chỉ giữ dữ liệu của tool đang dùng
+        r = db.execute("SELECT * FROM tool_ses WHERE user_id=? AND tool_id=?", (uid, t["id"])).fetchone()
+        if not r:
+            return None
+        hist, meta = json.loads(r["hist"] or "[]"), json.loads(r["meta"] or "{}")
+        if r["ver"] != t["updated"] or not isinstance(hist, list) or not hist or not isinstance(meta, dict):
+            db.execute("DELETE FROM tool_ses WHERE user_id=? AND tool_id=?", (uid, t["id"]))
+            return None
+        seed = int(r["seed"]) if r["seed"] is not None else secrets.randbits(31)
+        return {"hist": hist, "seed": seed, "meta": meta}
+    except (sqlite3.Error, ValueError, TypeError):
+        log.exception("Không đọc được dữ liệu tool đã lưu của %s", uid)
+        return None
+
+
+TOOL_FB_POS = ("dung", "trung", "thang", "win", "correct", "right")  # nút báo "dự đoán ĐÚNG" của tool
+TOOL_FB_NEG = ("sai", "truot", "thua", "lose", "wrong")  # nút báo "dự đoán SAI"
+TOOL_FB_FILLER = {"ket", "qua", "du", "doan", "da", "la", "bao", "phien", "nay", "van"}  # "Dự đoán đúng", "Kết quả sai"...
+
+
+def _nrm(s):
+    """Chữ thường, bỏ dấu tiếng Việt."""
+    s = unicodedata.normalize("NFD", str(s or "").lower().replace("đ", "d"))
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def tool_fb_kind(text):
+    """Nút của tool có phải nút báo Đúng / Sai không? -> 'ok' | 'bad' | None. Chỉ nhận chữ ngắn BẮT ĐẦU bằng từ khóa
+    (\"Đúng\", \"Sai rồi\", \"Dự đoán đúng\", \"✅\"), nên \"Xóa nội dung\" hay \"Dự đoán\" không bị nhầm."""
+    raw = str(text or "")
+    toks = re.findall(r"[a-z0-9]+", _nrm(raw))
+    if not toks:
+        return "ok" if re.search("[✅✔☑👍]", raw) else ("bad" if re.search("[❌✖✘👎]", raw) else None)
+    if len(toks) > 4:
+        return None
+    while toks and toks[0] in TOOL_FB_FILLER:
+        toks.pop(0)
+    if not toks or len(toks) > 2:
+        return None
+    return "ok" if toks[0] in TOOL_FB_POS else ("bad" if toks[0] in TOOL_FB_NEG else None)
 
 
 def tool_acts(t, ses):
@@ -4478,8 +4549,16 @@ def tool_acts(t, ses):
     return [a for a in tool_schema(t).get("actions") or [] if not a.get("secondary")]
 
 
-def tool_act_rows(acts):
-    btns = [B(f"▶️ {_short(a['text'], 30)}", callback_data=f"tla:{k}") for k, a in enumerate(acts)]
+def tool_act_rows(acts, fb=False):
+    """Nút của tool. fb=False: nút chạy / dự đoán · fb=True: nút Đúng / Sai. Chỉ số trong callback tla:<k> là vị trí trong CẢ danh sách acts."""
+    btns = []
+    for k, a in enumerate(acts):
+        kind = tool_fb_kind(a.get("text"))
+        if bool(kind) != fb:
+            continue
+        label = re.sub(r"^[^\w]+", "", str(a.get("text") or "")).strip() or str(a.get("text") or "")
+        icon = {"ok": "✅", "bad": "❌"}.get(kind, "▶️")
+        btns.append(B(f"{icon} {_short(label, 28)}", callback_data=f"tla:{k}"))
     return [btns[j:j + 2] for j in range(0, len(btns), 2)]
 
 
@@ -4512,8 +4591,64 @@ def tool_wait_note(t, ses):
 
 
 def tool_hist_line(ses):
-    n = len(ses.get("hist") or [])
-    return f"🧮 Đang giữ <b>{n}</b> lượt · <i>quay lại / thoát tool là xóa hết</i>" if n else ""
+    """Dòng thống kê trên màn nhập: số ván đã lưu + đúng / sai thật khách đã báo."""
+    tl = ses.get("tally") or {}
+    ok, bad = int(tl.get("ok", 0)), int(tl.get("bad", 0))
+    n = ok + bad or int(ses.get("rounds") or 0)
+    if not n:
+        return ""
+    s = f"📚 Đã lưu <b>{n}</b> ván"
+    if ok + bad:
+        s += f" · ✅ {ok} · ❌ {bad} ({round(ok * 100 / (ok + bad))}%)"
+    return s + " · <i>thoát tool là xóa hết</i>"
+
+
+def _tool_is_md5_field(f):
+    return bool(re.search(r"md5|hash", _nrm(f"{f.get('label') or ''} {f.get('key') or ''}")))
+
+
+def tool_multi_ok(fields, i):
+    """Còn ≥2 ô nhập chữ trong đó có ô MD5 -> khách được gửi cả phiên + MD5 trong 1 tin."""
+    rest = fields[i:]
+    return (len(rest) >= 2 and any(_tool_is_md5_field(f) for f in rest)
+            and all(f.get("kind") not in ("select", "radio", "checkbox", "multiselect", "textarea") for f in rest))
+
+
+def tool_multi_fill(fields, i, text):
+    """Khách gửi nhiều ô trong 1 tin (vd \"2458136 5d41402abc4b2a76b9719d911017c592\") -> {key: giá trị} cho các ô còn lại.
+    Chỉ nhận khi có ĐÚNG 1 chuỗi MD5 (32 ký tự hex) và số phần tử khớp số ô còn lại; MD5 tự về đúng ô MD5 dù gõ trước hay sau.
+    Không khớp -> None, bot hỏi từng ô như cũ."""
+    if not tool_multi_ok(fields, i):
+        return None
+    rest = fields[i:]
+    toks = text.split()
+    if len(toks) != len(rest):
+        return None
+    hx = [k for k, tk in enumerate(toks) if re.fullmatch(r"[0-9a-fA-F]{32}", tk)]
+    if len(hx) != 1:
+        return None
+    md5f = [k for k, f in enumerate(rest) if _tool_is_md5_field(f)]
+    if len(md5f) == 1 and md5f[0] != hx[0]:
+        toks[md5f[0]], toks[hx[0]] = toks[hx[0]], toks[md5f[0]]
+    out = {}
+    for f, tk in zip(rest, toks):
+        if f.get("kind") == "number":
+            tk = tk.replace(",", ".")
+            if not re.fullmatch(r"-?\d+(\.\d+)?", tk):
+                return None
+        out[f["key"]] = tk
+    return out
+
+
+def tool_trim(ses):
+    """Phiên quá dài: bỏ ván CŨ NHẤT (cả cặp dự đoán + đúng / sai) để dùng tiếp, không bắt khách xóa dữ liệu."""
+    h = ses["hist"]
+    if len(h) < TOOL_HIST_MAX:
+        return
+    cut = len(h) - (TOOL_HIST_MAX - 2)
+    while cut < len(h) and h[cut].get("fb"):  # không cắt giữa 1 ván: bước đúng / sai phải đi sau bước dự đoán của nó
+        cut += 1
+    del h[:cut]
 
 
 def tool_session(ctx):
@@ -4539,7 +4674,7 @@ def tool_step_view(t, ses, note=""):
     head = f"🧰 <b>{esc(t['name'])}</b>\n{LINE}\n"
     if ses.get("hist"):
         head += tool_hist_line(ses) + "\n\n"
-    nav = [B("⬅️ Share Tool", callback_data=f"tls:{ses['page']}"), B("🏠 Trang chủ", callback_data="home")]
+    nav = [B("⬅️ Share Tool", callback_data=f"tls:{ses['page']}"), B("🚪 Thoát tool", callback_data="home")]
     done = [
         f"✔️ {esc(_short(f.get('label'), 24))}: <code>{_val_short(ses.get('disp', {}).get(f['key'], ses['vals'][f['key']]), 30)}</code>"
         for f in fields[:i] if f["key"] in ses["vals"]
@@ -4585,6 +4720,9 @@ def tool_step_view(t, ses, note=""):
             lines.append(f"Mặc định: <code>{_val_short(default, 60)}</code>")
         if default not in ("", None) or not f.get("required"):
             rows.append([B("⏭ Giữ mặc định" if default not in ("", None) else "⏭ Bỏ qua", callback_data=f"tlk:{i}")])
+    if typing and tool_multi_ok(fields, i):
+        lines.append("⚡ <i>Nhập nhanh: gửi " + " + ".join(f"<b>{esc(_short(x.get('label') or x.get('key'), 20))}</b>" for x in fields[i:])
+                     + " trong 1 tin, cách nhau bằng dấu cách — tool dự đoán ngay.</i>")
     if i > 0:
         rows.append([B("◀️ Bước trước", callback_data="tlp")])
     rows.append(nav)
@@ -4613,36 +4751,52 @@ async def tool_begin(q, ctx, t, page):
     if not sc.get("fields") and not sc.get("actions"):
         await show(q, ctx, *tools_screen(page))
         return "Tool này chưa đọc được ô nhập / nút bấm nào, vui lòng báo admin."
+    saved = tool_ses_load(q.from_user.id, t)  # còn dữ liệu đã lưu (chưa thoát tool, vd bot vừa khởi động lại) -> làm tiếp
+    meta = (saved or {}).get("meta") or {}
     ses = {
         "tid": t["id"], "ver": t["updated"], "page": page, "vals": {}, "i": 0, "act": None,
         "chat": q.message.chat_id, "msg": q.message.message_id, "busy": False,
-        "hist": [], "acts": None, "wait": None, "seed": secrets.randbits(31),  # phiên mới = dữ liệu trống
+        "hist": saved["hist"] if saved else [], "acts": None, "wait": None,
+        "seed": saved["seed"] if saved else secrets.randbits(31),  # phiên mới = dữ liệu trống
+        "tally": {"ok": int(meta.get("ok") or 0), "bad": int(meta.get("bad") or 0)},
+        "rounds": int(meta.get("rounds") or 0), "main": meta.get("main"),
     }
     ctx.user_data["toolrun"] = ses
     need = tool_need_hint(t)
-    note = (f"ℹ️ Theo logic trong file, tool cần tích khoảng <b>{need}</b> ván rồi mới dự đoán. "
-            f"Bot sẽ hỏi lần lượt, đủ dữ liệu là tự dự đoán.") if need else ""
+    if saved:
+        note = "♻️ Đã khôi phục các ván bạn đã lưu. Nhập ván tiếp theo để tool dự đoán tiếp."
+    else:
+        note = (f"ℹ️ Theo logic trong file, tool cần tích khoảng <b>{need}</b> ván rồi mới dự đoán. "
+                f"Bot sẽ hỏi lần lượt, đủ dữ liệu là tự dự đoán.") if need else ""
     await tool_advance(ctx, ses, t, q.from_user.id, q, note)
 
 
 async def tool_advance(ctx, ses, t, uid, q=None, note=""):
-    """Còn ô nhập -> hỏi tiếp. Hết ô: đang nhập tiếp -> bấm lại nút của lượt trước; có tối đa 1 nút -> chạy luôn;
-    nhiều nút -> hỏi chọn."""
+    """Còn ô nhập -> hỏi tiếp. Nhập đủ -> CHẠY LUÔN nút dự đoán (nút Đúng / Sai không bao giờ tự bấm);
+    chỉ khi tool có nhiều nút dự đoán mà chưa biết dùng nút nào mới hỏi chọn."""
     if ses["i"] < len(tool_schema(t).get("fields") or []):
         return await tool_render(ctx, ses, t, q, note)
     acts = tool_acts(t, ses)
-    if ses["hist"]:
-        last = ses["hist"][-1]["action"]
-        if last is None or any(a["key"] == last for a in acts):
-            return await tool_run(ctx, ses, t, uid, last, q)
-    if len(acts) <= 1:
-        return await tool_run(ctx, ses, t, uid, acts[0]["key"] if acts else None, q)
-    ctx.user_data.pop("await", None)
-    await tool_render(ctx, ses, t, q, note)
+    main = [a for a in acts if not tool_fb_kind(a.get("text"))] or acts  # tool chỉ còn nút đúng / sai -> như cũ
+    if len(main) > 1:
+        if ses.get("main") in [a["key"] for a in main]:
+            return await tool_run(ctx, ses, t, uid, ses["main"], q)
+        ctx.user_data.pop("await", None)
+        return await tool_render(ctx, ses, t, q, note)
+    return await tool_run(ctx, ses, t, uid, main[0]["key"] if main else None, q)
+
+
+def tool_session_value(t, ses):
+    """Số phiên khách đã nhập (ô có nhãn 'phiên' / 'session'), để ghi vào dòng dự đoán."""
+    for f in tool_schema(t).get("fields") or []:
+        n = _nrm(f"{f.get('label') or ''} {f.get('key') or ''}")
+        if re.search(r"phien|session", n) and not re.search(r"md5|hash", n):
+            return str(ses["vals"].get(f["key"]) or "").strip()
+    return ""
 
 
 def tool_result_view(t, ses, res, uid):
-    sc = tool_schema(t)
+    """Màn kết quả GỌN: chỉ dự đoán (kèm số phiên). Tool có nút Đúng / Sai -> hiện nút đó để khách báo rồi bot lưu + về màn nhập."""
     head = f"🧰 <b>{esc(t['name'])}</b>\n{LINE}\n"
     body = []
     if not res.get("ok"):
@@ -4652,7 +4806,8 @@ def tool_result_view(t, ses, res, uid):
     else:
         text = (res.get("text") or "").strip()
         if text:
-            body.append("📊 <b>KẾT QUẢ</b>\n" + esc(text[:3500]))
+            sv = tool_session_value(t, ses)
+            body.append("🎯 <b>DỰ ĐOÁN" + (f" PHIÊN <code>{esc(_short(sv, 24))}</code>" if sv else "") + "</b>\n" + esc(text[:3500]))
         for a in res.get("alerts") or []:
             body.append("💬 Tool báo: " + esc(_short(a, 300)))
         if not text and not res.get("alerts"):
@@ -4666,25 +4821,31 @@ def tool_result_view(t, ses, res, uid):
         body.append(tool_wait_note(t, ses))
     if res.get("ok") and res.get("replayMiss") and is_admin(uid):  # nút ở lượt cũ bị khóa / đổi tên -> dữ liệu tích ván có thể thiếu
         body.append(f"🛠 <i>Chỉ admin thấy: {int(res['replayMiss'])} lượt cũ không phát lại được (nút bị khóa hoặc đổi tên) — dữ liệu tích ván có thể thiếu.</i>")
-    if ses.get("hist"):
-        body.append(tool_hist_line(ses))
-    fields = sc.get("fields") or []
+    fields = tool_schema(t).get("fields") or []
     acts = tool_acts(t, ses)
-    rows = [[B("➕ Nhập tiếp", callback_data="tlm")]] if fields else []
-    rows += tool_act_rows(acts)
-    if not fields and not acts:
-        rows.append([B("🔄 Chạy lại", callback_data="tlg")])
-    rows.append([B("🗑 Xóa dữ liệu, làm lại", callback_data=f"tl:{t['id']}:{ses['page']}")])
-    rows.append([B("⬅️ Share Tool", callback_data=f"tls:{ses['page']}"), B("🏠 Trang chủ", callback_data="home")])
+    fb_rows = tool_act_rows(acts, fb=True) if res.get("ok") else []
+    rows = []
+    if fb_rows:
+        body.append("👇 <b>Ván này dự đoán đúng hay sai?</b> Chọn xong bot lưu lại và quay về màn nhập ván mới.")
+        rows += fb_rows
+        if fields:
+            rows.append([B("⏭ Bỏ qua, nhập ván tiếp", callback_data="tlm")])
+    else:
+        if fields:
+            rows.append([B("➕ Nhập ván tiếp", callback_data="tlm")])
+        rows += tool_act_rows(acts)
+        if not fields and not acts:
+            rows.append([B("🔄 Chạy lại", callback_data="tlg")])
+    rows.append([B("⬅️ Share Tool", callback_data=f"tls:{ses['page']}"), B("🚪 Thoát tool", callback_data="home")])
     return head + "\n\n".join(body), K(rows)
 
 
-async def tool_run(ctx, ses, t, uid, action, q=None):
-    """Chạy tool bằng dữ liệu khách đã nhập và hiện kết quả."""
+async def tool_run(ctx, ses, t, uid, action, q=None, fb=None):
+    """Chạy tool bằng dữ liệu khách đã nhập và hiện kết quả. fb = 'ok' / 'bad' khi khách vừa bấm nút Đúng / Sai:
+    chạy xong thì LƯU ván đó và tự quay về màn nhập ván mới."""
     if ses.get("busy"):
         return "⏳ Tool đang chạy, vui lòng đợi."
-    if len(ses["hist"]) >= TOOL_HIST_MAX:
-        return f"Đã đủ {TOOL_HIST_MAX} lượt. Bấm “Xóa dữ liệu, làm lại” để bắt đầu lại."
+    tool_trim(ses)
     atext = next((a["text"] for a in tool_acts(t, ses) if a["key"] == action), None)
     if atext is None and ses["hist"] and ses["hist"][-1]["action"] == action:
         atext = ses["hist"][-1]["text"]
@@ -4708,7 +4869,12 @@ async def tool_run(ctx, ses, t, uid, action, q=None):
         }
         res = await tool_node(req, TOOL_TIMEOUT + len(ses["hist"]) // 2)
         if res.get("ok"):
-            ses["hist"].append({"values": dict(ses["vals"]), "action": action, "text": atext})
+            ses["hist"].append({"values": dict(ses["vals"]), "action": action, "text": atext, "fb": fb})
+            if fb:  # khách báo đúng / sai -> cộng thống kê
+                ses.setdefault("tally", {})[fb] = int(ses.get("tally", {}).get(fb, 0)) + 1
+            else:
+                ses["main"] = action
+                ses["rounds"] = int(ses.get("rounds") or 0) + 1
             if isinstance(res.get("actions"), list):  # runner riêng (TOOL_RUNNER) không trả -> giữ nút theo file
                 ses["acts"] = res["actions"]
             w = res.get("waiting")
@@ -4719,9 +4885,18 @@ async def tool_run(ctx, ses, t, uid, action, q=None):
                 "ON CONFLICT(tool_id,user_id) DO UPDATE SET cnt=cnt+1, last_at=excluded.last_at",
                 (t["id"], uid, now, now),
             )
+            tool_ses_save(uid, ses)  # lưu dữ liệu khách ngay sau mỗi lượt (chỉ xóa khi khách thoát tool)
         elif res.get("infra"):
             log.error("Share Tool #%s không chạy được: %s", t["id"], res.get("error"))
         fields = tool_schema(t).get("fields") or []
+        if res.get("ok") and fb and fields:
+            # khách vừa báo đúng / sai -> đã lưu, về thẳng màn nhập phiên + MD5 để làm ván mới
+            ses["i"], ses["vals"], ses["disp"] = 0, {}, {}
+            note = "💾 <b>Đã lưu ván vừa rồi:</b> " + ("✅ Đúng" if fb == "ok" else "❌ Sai")
+            if ses.get("wait"):
+                note += "\n" + tool_wait_note(t, ses)
+            await tool_render(ctx, ses, t, None, note)
+            return
         if res.get("ok") and ses.get("wait") and ses["wait"].get("by") == "locked" and fields:
             # nút chính đang khóa, không còn nút nào bấm được => tool chỉ còn thiếu dữ liệu: hỏi luôn lượt nhập kế tiếp
             ses["i"], ses["vals"], ses["disp"] = 0, {}, {}
@@ -4738,7 +4913,7 @@ async def tool_run(ctx, ses, t, uid, action, q=None):
 
 
 async def tool_cb(q, ctx, data, user):
-    """Các nút trong lúc dùng tool: chọn giá trị (tlv) · giữ mặc định (tlk) · bước trước (tlp) · bấm nút của tool (tla) · chạy lại (tlg) · nhập tiếp lượt mới (tlm)."""
+    """Các nút trong lúc dùng tool: chọn giá trị (tlv) · giữ mặc định (tlk) · bước trước (tlp) · bấm nút của tool, gồm Đúng / Sai (tla) · chạy lại (tlg) · nhập ván tiếp (tlm)."""
     uid = user["id"]
     ses, t = tool_session(ctx)
     if not ses:
@@ -4765,7 +4940,8 @@ async def tool_cb(q, ctx, data, user):
         acts = tool_acts(t, ses)
         if len(p) < 2 or not p[1].isdigit() or int(p[1]) >= len(acts):
             return
-        return await tool_run(ctx, ses, t, uid, acts[int(p[1])]["key"], q)
+        a = acts[int(p[1])]
+        return await tool_run(ctx, ses, t, uid, a["key"], q, fb=tool_fb_kind(a.get("text")))
     # tlv / tlk: thuộc ô đang hỏi
     if len(p) < 2 or not p[1].isdigit() or int(p[1]) != ses["i"] or ses["i"] >= len(fields):
         return await tool_advance(ctx, ses, t, uid, q)  # nút của bước cũ: hiện lại bước hiện tại
@@ -4805,6 +4981,11 @@ async def tool_text_in(ctx, uid, st, text):
     ses["chat"], ses["msg"] = st["chat"], st["msg"]
     if len(text) > TOOL_FIELD_MAX:
         return await tool_render(ctx, ses, t, None, f"⚠️ Quá dài ({len(text)}/{TOOL_FIELD_MAX} ký tự). Hãy rút gọn.")
+    multi = tool_multi_fill(fields, ses["i"], text)  # "<phiên> <md5>" trong 1 tin -> điền hết các ô còn lại, chạy luôn
+    if multi:
+        ses["vals"].update(multi)
+        ses["i"] = len(fields)
+        return await tool_advance(ctx, ses, t, uid, None)
     if f.get("kind") == "number":
         num = text.replace(" ", "").replace(",", ".")
         if not re.fullmatch(r"-?\d+(\.\d+)?", num):
@@ -6946,7 +7127,7 @@ async def admin_route(q, ctx, data, uid):
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("await", None)
-    tool_drop(ctx)
+    tool_drop(ctx, update.effective_user.id)
     u = get_user(update.effective_user)
     await safe_delete(update.message)
     if u["banned"] and not is_admin(u["id"]):  # tài khoản bị admin chính khóa
@@ -7041,7 +7222,7 @@ def perm_only(perm, fn):
 async def cmd_admin(update, ctx):
     ctx.user_data.pop("wiz", None)
     ctx.user_data.pop("await", None)
-    tool_drop(ctx)
+    tool_drop(ctx, update.effective_user.id)
     text, kb = admin_panel(update.effective_user.id)
     await update.message.reply_text(text, reply_markup=kb)
 
