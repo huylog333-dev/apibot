@@ -11,6 +11,7 @@ KEY được SINH BỞI TOOL SUNVIW (cùng hệ key với panel) qua API ẩn + 
 import asyncio
 import hashlib
 import html
+import io
 import json
 import logging
 import os
@@ -341,6 +342,7 @@ _ensure_cols("share_tools", {"boxed": "INTEGER NOT NULL DEFAULT 0"})  # thời �
 _ensure_cols("feedback", {"game": "TEXT"})  # game khách chọn khi gửi feedback
 _ensure_cols("feedback", {"tool": "TEXT"})  # feedback Tool Free: tên tool khách chọn (lưu tên, tool bị xóa vẫn còn)
 _ensure_cols("feedback", {"photos": "TEXT", "album": "TEXT"})  # photos = JSON list file_id (nhiều ảnh); album = JSON list message_id album ở chat khách (để xóa)
+_ensure_cols("giftcodes", {"batch": "TEXT"})  # mã lô: gifcode tạo hàng loạt cùng 1 lần có chung batch (NULL = mã lẻ)
 _ensure_cols("users", {"blocked": "INTEGER NOT NULL DEFAULT 0"})  # khách đã chặn bot -> broadcast bỏ qua
 _ensure_cols("users", {"banned": "INTEGER NOT NULL DEFAULT 0"})  # admin chính khóa tài khoản khách (không dùng được bot)
 _ensure_cols("suggestions", {"reply": "TEXT", "replied_by": "INTEGER", "replied_at": "INTEGER"})  # admin trả lời góp ý (gửi riêng cho khách đó)
@@ -388,6 +390,22 @@ def pkg_days(code):
     """'30d' -> 30. Gói không phải dạng ngày -> None."""
     m = re.fullmatch(r"(\d+)d", (code or "").lower())
     return int(m.group(1)) if m else None
+
+
+GIFT_HOURS_MAX = 720  # gifcode tặng key theo GIỜ: tối đa 720 giờ (30 ngày) — khớp SUNVIW_BOT_GIFT_HOURS_MAX ở server sunviw
+GIFT_BULK_MAX = 500  # tạo hàng loạt: tối đa số mã / 1 lần
+
+
+def pkg_hours(code):
+    """'6h' -> 6 (gói tặng theo GIỜ, chỉ dùng cho gifcode). Không phải dạng giờ -> None."""
+    m = re.fullmatch(r"(\d{1,4})h", (code or "").lower())
+    return int(m.group(1)) if m and int(m.group(1)) >= 1 else None
+
+
+def pkg_secs(code):
+    """'30d' -> 2592000 · '6h' -> 21600 (thời lượng gói, giây). Sai định dạng -> None."""
+    m = re.fullmatch(r"(\d+)([hd])", (code or "").lower())
+    return int(m.group(1)) * (3600 if m.group(2) == "h" else 86400) if m else None
 
 
 def parse_amount(s):
@@ -669,8 +687,10 @@ GIFT_USAGE = (
     "<code>/gifcode keypct 20 [lượt] [MÃ]</code>  giảm 20% giá key\n"
     "<code>/gifcode keyflat 5000 [lượt] [MÃ]</code>  giảm 5.000đ giá key\n"
     "<code>/gifcode money 50000 [lượt] [MÃ]</code>  tặng tiền vào số dư\n"
-    "<code>/gifcode key lc79 30d [lượt] [MÃ]</code>  tặng 1 key (sunviw sinh key)\n"
-    "<i>lượt = số lượng được nhập (mặc định 1). Hoặc dùng nút trong /admin → Tạo Gifcode.\n"
+    "<code>/gifcode key lc79 30d [lượt] [MÃ]</code>  tặng 1 key theo NGÀY (sunviw sinh key)\n"
+    f"<code>/gifcode key lc79 6h [lượt] [MÃ]</code>  tặng 1 key theo GIỜ (1h – {GIFT_HOURS_MAX}h)\n"
+    f"<code>/gifcode key lc79 6h 1 x50</code>  tạo HÀNG LOẠT 50 mã (xN, tối đa {GIFT_BULK_MAX}) — mã ngẫu nhiên, kèm file .txt\n"
+    "<i>lượt = số lượng được nhập / mã (mặc định 1). Hoặc dùng nút trong /admin → Tạo Gifcode.\n"
     "Thêm <code>box</code> ở CUỐI lệnh để đăng gifcode lên box, vd: <code>/gifcode money 50000 10 box</code></i>"
 )
 
@@ -783,16 +803,58 @@ def create_promo(kind, value, game, pkg, min_amount, secs):
     return db.execute("SELECT * FROM promos WHERE id=?", (pid,)).fetchone()
 
 
-def create_gift(uid, kind, value, game, pkg, uses, code):
+def create_gift(uid, kind, value, game, pkg, uses, code, batch=None):
     """Tạo gifcode -> row, hoặc None nếu mã đã tồn tại."""
     try:
         db.execute(
-            "INSERT INTO giftcodes(code,kind,amount,game,pkg_code,max_uses,created_by,created) VALUES(?,?,?,?,?,?,?,?)",
-            (code, kind, value, game, pkg, uses, uid, int(time.time())),
+            "INSERT INTO giftcodes(code,kind,amount,game,pkg_code,max_uses,created_by,created,batch) VALUES(?,?,?,?,?,?,?,?,?)",
+            (code, kind, value, game, pkg, uses, uid, int(time.time()), batch),
         )
     except sqlite3.IntegrityError:
         return None
     return db.execute("SELECT * FROM giftcodes WHERE code=?", (code,)).fetchone()
+
+
+_GC_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # bỏ ký tự dễ nhầm (0/O, 1/I)
+
+
+def create_gift_batch(uid, kind, value, game, pkg, uses, count):
+    """Tạo HÀNG LOẠT `count` gifcode ngẫu nhiên (secrets, 10 ký tự) cùng 1 lô -> (mã lô, [danh sách mã])."""
+    batch = secrets.token_hex(3).upper()
+    codes, now = [], int(time.time())
+    with tx() as c:
+        for _ in range(count * 20):
+            if len(codes) >= count:
+                break
+            code = "GC" + "".join(secrets.choice(_GC_ALPHA) for _ in range(10))
+            added = c.execute(
+                "INSERT OR IGNORE INTO giftcodes(code,kind,amount,game,pkg_code,max_uses,created_by,created,batch) VALUES(?,?,?,?,?,?,?,?,?)",
+                (code, kind, value, game, pkg, uses, uid, now, batch),
+            ).rowcount
+            if added:
+                codes.append(code)
+    return batch, codes
+
+
+async def send_gift_batch(bot, chat, batch, codes, gft, uses):
+    """Gửi danh sách mã vừa tạo hàng loạt: vài mã đầu hiện ngay trong tin + file .txt chứa TOÀN BỘ mã."""
+    shown = codes[:20]
+    more = f"\n<i>… và {len(codes) - len(shown)} mã nữa trong file bên dưới.</i>" if len(codes) > len(shown) else ""
+    text = (
+        f"📦 <b>LÔ GIFCODE #{batch}</b> · {len(codes)} mã\n{LINE}\n"
+        f"Phần thưởng mỗi mã: {gift_reward_text(gft)}\n"
+        f"🔢 Mỗi mã nhập tối đa: <b>{uses}</b> lượt (mỗi khách 1 lần / mã)\n{LINE}\n"
+        + "\n".join(f"<code>{c}</code>" for c in shown) + more
+    )
+    try:
+        await bot.send_message(chat, text)
+        data = ("\n".join(codes) + "\n").encode("utf-8")
+        await bot.send_document(
+            chat, document=io.BytesIO(data), filename=f"gifcode_{batch}.txt",
+            caption=f"📄 {len(codes)} gifcode · lô #{batch}\nMỗi dòng 1 mã — copy gửi cho khách.",
+        )
+    except TelegramError as e:
+        log.warning("Gửi danh sách gifcode lô %s lỗi: %s", batch, e)
 
 
 # ============================== THÔNG BÁO LÊN BOX ==============================
@@ -908,8 +970,11 @@ def home_screen(u):
         [B("🛒 Mua Key", callback_data="buy"), B("💰 Nạp Tiền", callback_data="dep")],
         [B("💬 Feedback", callback_data="fb"), B("📜 Lịch Sử Số Dư", callback_data="hist")],
     ]
+    rst_btn = B("🔄 Reset Thiết Bị", callback_data="rst")  # khách dán key -> bot check key trong server -> xác nhận reset thiết bị
     if key_view(u["id"]):  # 0/6 game còn key (chưa mua / hết hạn hết) -> nút tự ẩn
-        rows.append([B("🔑 Game Đã Mua Key", callback_data="mk")])
+        rows.append([B("🔑 Game Đã Mua Key", callback_data="mk"), rst_btn])
+    else:
+        rows.append([rst_btn])
     if tools_count():  # admin chưa đăng tool nào -> nút tự ẩn
         rows.append([B("🧰 Share Tool", callback_data="tls")])
     url = cskh_url()
@@ -1154,6 +1219,13 @@ def build_prompts():
                 f"Gõ mã gifcode của bạn rồi gửi vào đây.\n"
                 f"Gifcode có thể là: <b>tiền</b> / <b>key</b> / <b>tặng thêm % khi nạp</b> / <b>giảm giá key</b>."
             ),
+            "rst_key": (
+                f"🔄 <b>RESET THIẾT BỊ KEY</b>\n{LINE}\n"
+                f"Đổi máy / mất thiết bị? Dán <b>key game</b> của bạn vào đây.\n"
+                f"Bot sẽ <b>tự kiểm tra key có trong hệ thống không</b> — nếu có sẽ báo <b>“Tìm thấy key”</b> "
+                f"và hỏi bạn xác nhận trước khi gỡ thiết bị cũ.\n\n"
+                f"<i>Tin nhắn chứa key sẽ được xóa ngay sau khi bạn gửi.</i>"
+            ),
             "fb_photo": (
                 f"💬 <b>GỬI FEEDBACK</b>\n{LINE}\n"
                 f"📸 Gửi tối đa <b>{FB_PHOTOS_MAX} ảnh</b> (chọn nhiều ảnh cùng lúc hoặc gửi từng ảnh; ảnh thường hay <b>file</b> .jpg/.png đều được).\n"
@@ -1235,7 +1307,7 @@ def build_prompts():
 
 BC_MAX = 3500  # độ dài tối đa 1 thông báo (khớp giới hạn của sunviw)
 build_prompts()
-PROMPT_BACK = {"amount": "dep", "gift": "dep", "fb_photo": "fb", "fb_text": "home", "sg_text": "home", "sg_reply": "adm:mail", "bc": "adm", "bc_text": "adm", "cm_find": "adm:cm", "cm_add": "adm:cm", "cm_sub": "adm:cm", "tool_file": "adm:sh:0", "tool_name": "adm:sh:0", "tool_ren": "adm:sh:0", "tool_upd": "adm:sh:0", "tool_in": "tls"}
+PROMPT_BACK = {"rst_key": "home", "amount": "dep", "gift": "dep", "fb_photo": "fb", "fb_text": "home", "sg_text": "home", "sg_reply": "adm:mail", "bc": "adm", "bc_text": "adm", "cm_find": "adm:cm", "cm_add": "adm:cm", "cm_sub": "adm:cm", "tool_file": "adm:sh:0", "tool_name": "adm:sh:0", "tool_ren": "adm:sh:0", "tool_upd": "adm:sh:0", "tool_in": "tls"}
 
 # ============================== GỬI / SỬA TIN NHẮN ==============================
 
@@ -1925,6 +1997,8 @@ async def run_purchase(pid):
             return {"status": "skip", "pu": pu}
         body = {"ref": pu["ref"], "game": pu["game"], "days": pu["days"], "base": pu["base"], "paid": pu["paid"],
                 "tg": pu["user_id"], "src": pu["src"]}
+        if pkg_hours(pu["pkg_code"]) and pu["src"] == "gift":  # key tặng theo GIỜ: days = 0, server đọc "hours"
+            body["hours"] = pkg_hours(pu["pkg_code"])
         try:
             res = await api.call("buy", body)
         except ApiDown as e:
@@ -1938,9 +2012,15 @@ async def run_purchase(pid):
         _buying.discard(pid)
 
 
-def dur_text(days, from_use):
+def dur_lbl(days, pkg=None):
+    """'6 giờ' (gói tặng theo giờ) hoặc 'N ngày'."""
+    h = pkg_hours(pkg)
+    return f"{h} giờ" if h else f"{days} ngày"
+
+
+def dur_text(days, from_use, pkg=None):
     note = "bắt đầu tính từ <b>lần dùng đầu tiên</b>" if from_use else "tính từ lúc mua"
-    return f"⏳ Thời hạn: <b>{days} ngày</b> ({note})"
+    return f"⏳ Thời hạn: <b>{dur_lbl(days, pkg)}</b> ({note})"
 
 
 def purchase_ok_text(pu):
@@ -1964,7 +2044,7 @@ def purchase_ok_text(pu):
         f"{pay}"
         f"🔑 Key của bạn:\n<code>{esc(pu['key_text'])}</code>\n"
         f"<i>👆 Chạm vào key để sao chép.</i>\n"
-        f"{dur_text(pu['days'], pu['from_use'])}\n{LINE}\n"
+        f"{dur_text(pu['days'], pu['from_use'], pu['pkg_code'])}\n{LINE}\n"
     )
     if link:
         text += f"🔗 Link game:\n{esc(link)}\n{LINE}\n"
@@ -2057,7 +2137,7 @@ async def recover_pending(app):
                 try:
                     await app.bot.send_message(
                         aid,
-                        f"⚠️ Đơn mua key <b>#{pu['id']}</b> của khách <code>{pu['user_id']}</code> ({esc(pu['game'])} · {pu['days']} ngày) "
+                        f"⚠️ Đơn mua key <b>#{pu['id']}</b> của khách <code>{pu['user_id']}</code> ({esc(pu['game'])} · {pkg_label(pu['pkg_code'])}) "
                         f"đã chờ sunviw hơn 10 phút (đã thử {pu['tries']} lần). Tiền đang được giữ — bot tự thử lại / tự hoàn khi xong. "
                         f"Kiểm tra SUNVIW_URL / SUNVIW_BOT_SECRET / server sunviw.",
                     )
@@ -2092,8 +2172,9 @@ def redeem_gift(uid, code):
             res = {"status": "ok", "text": f"💲 <b>+{money(g['amount'])}</b> đã được cộng vào số dư."}
         else:  # gifcode tặng key: key do SUNVIW sinh (tính là key tặng, không vào doanh thu)
             gm = c.execute("SELECT * FROM games WHERE code=? AND api=1", (g["game"],)).fetchone()
-            days = pkg_days(g["pkg_code"])
-            if not gm or not days:
+            hrs = pkg_hours(g["pkg_code"])  # gifcode tặng key theo GIỜ: days = 0, thời lượng nằm ở pkg_code ('6h')
+            days = 0 if hrs else pkg_days(g["pkg_code"])
+            if not gm or not (hrs or days):
                 return {"status": "nostock"}
             if not (api_fresh() and gm["online"] and gm["sell"]):
                 return {"status": "offline"}  # game đang OFF / bảo trì: chưa trừ lượt gifcode, khách nhập lại sau
@@ -2247,19 +2328,20 @@ def _key_items(rows, st=None):
     out = []
     for r in rows:
         days = int(r["days"] or 0)
+        secs = pkg_secs(r["pkg_code"]) if pkg_hours(r["pkg_code"]) else days * 86400  # gói theo giờ: days = 0
         if st is not None:
             s = st.get(r["key_text"])
             if not isinstance(s, dict) or s.get("x"):
                 continue  # key đã bị xóa khỏi kho / đã hết hạn
             act, exp, left = bool(s.get("a")), int(s.get("e") or 0), int(s.get("l") or 0)
         elif r["from_use"]:  # hạn tính từ lần dùng đầu: bot không biết key đã kích hoạt chưa
-            act, exp, left = None, 0, days * 86400
+            act, exp, left = None, 0, secs
         else:
-            exp = int(r["done"] or r["created"] or now) + days * 86400
+            exp = int(r["done"] or r["created"] or now) + secs
             if exp <= now:
                 continue
             act, left = True, exp - now
-        out.append({"key": r["key_text"], "game": r["game"], "pkg": r["pkg_code"], "days": days,
+        out.append({"key": r["key_text"], "game": r["game"], "pkg": r["pkg_code"], "days": days, "secs": secs,
                     "act": act, "exp": exp, "left": left, "link": (r["link"] or "").strip()})
     return out
 
@@ -2310,8 +2392,8 @@ def _expiry_line(it):
     if it["act"] is True:
         return f"📅 Hạn sử dụng: <b>{fmt_dt(it['exp'])}</b>\n⏳ Còn lại: <b>{fmt_left(it['left'])}</b>"
     if it["act"] is False:
-        return f"📅 Hạn sử dụng: <b>{it['days']} ngày</b> — <i>chưa kích hoạt, bắt đầu tính từ lần dùng đầu tiên</i>"
-    return f"📅 Hạn sử dụng: <b>{it['days']} ngày</b> — <i>tính từ lần dùng đầu tiên</i>"
+        return f"📅 Hạn sử dụng: <b>{dur_lbl(it['days'], it['pkg'])}</b> — <i>chưa kích hoạt, bắt đầu tính từ lần dùng đầu tiên</i>"
+    return f"📅 Hạn sử dụng: <b>{dur_lbl(it['days'], it['pkg'])}</b> — <i>tính từ lần dùng đầu tiên</i>"
 
 
 def mk_game_screen(uid, code, with_link=True):
@@ -2333,6 +2415,113 @@ def mk_game_screen(uid, code, with_link=True):
         rows.append([B("🎮 Mở game", url=link)])
     rows.append([B("⬅️ Trở về", callback_data="mk"), B("🏠 Trang chủ", callback_data="home")])
     return text, K(rows)
+
+
+# ============================== RESET THIẾT BỊ KEY ==============================
+# Khách bấm "🔄 Reset Thiết Bị" -> dán key game -> bot hỏi sunviw (op keycheck): key có trong database không + đã gắn mấy thiết bị.
+# Có key -> báo "Tìm thấy key" + nút xác nhận -> keyreset gỡ TOÀN BỘ thiết bị (máy mở tool trước sẽ được gắn lại).
+# Giới hạn do SERVER giữ: tối đa N lần reset / key + giãn cách giữa 2 lần (SUNVIW_BOT_RESET_MAX / SUNVIW_BOT_RESET_COOLDOWN).
+# Chống dò key: sai 5 lần / 10 phút -> khóa tạm. Key admin phụ không bao giờ reset được qua bot.
+
+_rst_fails = {}
+
+
+def rst_blocked(uid):
+    now = time.time()
+    fails = [t for t in _rst_fails.get(uid, []) if now - t < 600]
+    _rst_fails[uid] = fails
+    return len(fails) >= 5
+
+
+def mask_key(k):
+    """'LC79-QY8K-A3SJ-R657-GTGN' -> 'LC79-QY8K-••••-••••-GTGN' (không hiện lại nguyên key)."""
+    p = str(k or "").split("-")
+    if len(p) >= 4:
+        return "-".join([p[0], p[1]] + ["••••"] * (len(p) - 3) + [p[-1]])
+    return (k[:4] + "••••" + k[-3:]) if len(k) > 8 else "••••"
+
+
+RST_WHY = {
+    "expired": "⛔ <b>Key đã hết hạn</b> nên không reset được. Mua key mới ở mục <b>Mua Key</b>.",
+    "no_device": "ℹ️ Key này <b>chưa gắn thiết bị nào</b> — bạn cứ mở tool / game trên máy mới là dùng được, không cần reset.",
+    "limit": "⛔ Key này <b>đã reset hết số lần cho phép</b>. Vui lòng liên hệ CSKH để được hỗ trợ.",
+}
+
+
+def rst_found(info, key):
+    """Màn hình sau khi tìm thấy key -> (text, kb)."""
+    h = int(info.get("hours") or 0)
+    pack = f"{h} giờ" if h else f"{int(info.get('days') or 0)} ngày"
+    if info.get("x"):
+        exp = "đã hết hạn"
+    elif info.get("a"):
+        exp = f"còn <b>{fmt_left(info.get('l') or 0)}</b>"
+    else:
+        exp = "chưa kích hoạt (bắt đầu tính từ lần dùng đầu tiên)"
+    rmax = int(info.get("rmax") or 0)
+    used = int(info.get("rc") or 0)
+    text = (
+        f"✅ <b>TÌM THẤY KEY</b>\n{LINE}\n"
+        f"🔑 Key: <code>{esc(mask_key(key))}</code>\n"
+        f"🎮 Game: <b>{esc(info.get('game_name') or info.get('game') or '?')}</b>\n"
+        f"⏱ Gói: <b>{pack}</b> · ⏳ {exp}\n"
+        f"📱 Thiết bị đã gắn: <b>{int(info.get('n') or 0)}/{int(info.get('m') or 1)}</b>\n"
+        + (f"🔄 Đã reset: <b>{used}/{rmax}</b> lần\n" if rmax else "")
+        + f"{LINE}\n"
+    )
+    if info.get("can"):
+        text += (
+            "Bạn có muốn <b>reset thiết bị</b> cho key này?\n"
+            "<i>Toàn bộ thiết bị đang gắn sẽ được gỡ — máy nào mở tool / game trước sẽ được gắn lại.</i>"
+        )
+        kb = K([[B("✅ Xác nhận reset", callback_data="rst:ok"), B("❌ Hủy", callback_data="rst:no")]])
+    else:
+        why = info.get("why")
+        if why == "cooldown":
+            text += f"⏳ Key vừa được reset gần đây. Bạn reset lại được sau <b>{fmt_left(info.get('wait') or 0)}</b>."
+        else:
+            text += RST_WHY.get(why, "⚠️ Key này hiện chưa reset được.")
+        kb = K([[B("🔄 Dán key khác", callback_data="rst"), B("🏠 Trang chủ", callback_data="home")]])
+    return text, kb
+
+
+async def rst_confirm(q, ctx, uid):
+    """Khách bấm ✅ Xác nhận reset."""
+    st = ctx.user_data.get("rst_key")
+    if not st or time.time() - st["t"] > 600:
+        ctx.user_data.pop("rst_key", None)
+        await start_prompt(q, ctx, "rst_key", "home")
+        return "Phiên xác nhận đã hết hạn — hãy dán lại key."
+    try:
+        res = await asyncio.wait_for(api.call("keyreset", {"tg": uid, "key": st["key"]}), 12)
+    except Exception as e:  # noqa: BLE001 — mất liên lạc / sunviw bản cũ chưa có thao tác này
+        log.warning("Reset thiết bị (khách %s) lỗi: %s", uid, e)
+        return "⚠️ Chưa kết nối được server lúc này. Thử bấm xác nhận lại sau ít phút."
+    if not isinstance(res, dict):
+        return "⚠️ Server trả lời không hợp lệ, thử lại sau."
+    ctx.user_data.pop("rst_key", None)
+    code = res.get("code")
+    kb = K([[B("🔄 Reset key khác", callback_data="rst"), B("🏠 Trang chủ", callback_data="home")]])
+    if res.get("ok"):
+        left = res.get("left", -1)
+        tail = f"\n🔄 Còn <b>{left}</b> lần reset cho key này." if isinstance(left, int) and left >= 0 else ""
+        log.info("Khách %s reset thiết bị key %s (gỡ %s thiết bị)", uid, mask_key(st["key"]), res.get("removed"))
+        await show(
+            q, ctx,
+            f"✅ <b>ĐÃ RESET THIẾT BỊ</b>\n{LINE}\n"
+            f"🔑 Key: <code>{esc(mask_key(st['key']))}</code>\n"
+            f"📱 Đã gỡ <b>{int(res.get('removed') or 0)}</b> thiết bị.\n"
+            f"Giờ bạn mở tool / game trên máy mới — máy dùng đầu tiên sẽ được gắn vào key.{tail}",
+            kb,
+        )
+        return
+    if code == "cooldown":
+        msg = f"⏳ Key vừa được reset gần đây. Thử lại sau <b>{fmt_left(res.get('wait') or 0)}</b>."
+    elif code == "not_found":
+        msg = "❌ Key này không còn trong hệ thống."
+    else:
+        msg = RST_WHY.get(code, "⚠️ Chưa reset được key này, vui lòng thử lại hoặc liên hệ CSKH.")
+    await show(q, ctx, f"🔄 <b>RESET THIẾT BỊ</b>\n{LINE}\n{msg}", kb)
 
 
 async def route(q, ctx, data):
@@ -2633,6 +2822,18 @@ async def route(q, ctx, data):
     if data.startswith(TOOL_SESSION_CALLBACKS):
         return await tool_cb(q, ctx, data, user)
 
+    # ---------- Reset thiết bị key ----------
+    if data == "rst":
+        ctx.user_data.pop("rst_key", None)
+        await start_prompt(q, ctx, "rst_key", "home")
+        return
+    if data == "rst:no":
+        ctx.user_data.pop("rst_key", None)
+        await show(q, ctx, *home_screen(user))
+        return
+    if data == "rst:ok":
+        return await rst_confirm(q, ctx, uid)
+
     # ---------- Gifcode / Feedback / Lịch sử ----------
     if data == "gift" or data.startswith("gift:"):  # gift:dep | gift:p:<id> = màn hình sẽ quay lại sau khi nhập mã
         back = data[5:]
@@ -2838,6 +3039,31 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data.pop("await", None)
         await delete_by_id(ctx.bot, chat, mid)
         await open_qr(ctx.bot, chat, uid, amount, ctx.user_data.pop("dep_gift", None))
+
+    elif st["type"] == "rst_key":  # khách dán key -> bot hỏi sunviw: key có trong database không
+        if rst_blocked(uid):
+            return await err("⛔ Bạn nhập sai quá nhiều lần. Vui lòng thử lại sau 10 phút.")
+        key = re.sub(r"[^A-Za-z0-9-]", "", text).upper()
+        if not re.fullmatch(r"[A-Z0-9]{2,10}(-[A-Z0-9]{2,8}){2,6}", key):
+            return await err("⚠️ <b>Key không đúng định dạng.</b> Hãy dán lại nguyên key (dạng <code>LC79-XXXX-XXXX-XXXX-XXXX</code>).")
+        try:
+            info = await asyncio.wait_for(api.call("keycheck", {"tg": uid, "key": key}), 12)
+        except Exception as e:  # noqa: BLE001 — mất liên lạc / sunviw bản cũ chưa có thao tác này
+            log.warning("Kiểm tra key reset (khách %s) lỗi: %s", uid, e)
+            return await err("⚠️ Chưa kết nối được server key lúc này. Thử lại sau ít phút nhé.")
+        if not isinstance(info, dict):
+            return await err("⚠️ Server trả lời không hợp lệ, thử lại sau.")
+        if not info.get("ok"):
+            if info.get("code") == "not_found":
+                _rst_fails.setdefault(uid, []).append(time.time())
+                return await err("❌ <b>Không tìm thấy key này</b> trong hệ thống. Kiểm tra lại key rồi dán lại.")
+            return await err("⚠️ Server chưa xử lý được, thử lại sau ít phút nhé.")
+        ctx.user_data.pop("await", None)
+        if info.get("can"):
+            ctx.user_data["rst_key"] = {"key": key, "t": time.time()}
+        else:
+            ctx.user_data.pop("rst_key", None)
+        await edit_or_send(ctx.bot, chat, mid, *rst_found(info, key))
 
     elif st["type"] == "gift":
         if gift_blocked(uid):
@@ -5806,7 +6032,10 @@ _exp_state = {}  # khách -> {"mid": id đơn key mới nhất đã xem, "next":
 
 def exp_threshold(it):
     """Còn dưới số giây này thì nhắc: tối đa EXPIRY_REMIND; gói ngắn thì nhỏ hơn (key 1 ngày không bị nhắc ngay sau khi mua)."""
-    return min(EXPIRY_REMIND, max(3600, int((it["days"] or 0) * 86400 * 0.34)))
+    secs = it.get("secs") or (it["days"] or 0) * 86400
+    if secs < 86400:  # gói theo GIỜ (key tặng): nhắc khi còn ~25% thời lượng (tối thiểu 10 phút)
+        return max(600, int(secs * 0.25))
+    return min(EXPIRY_REMIND, max(3600, int(secs * 0.34)))
 
 
 def exp_pick(items):
@@ -5970,14 +6199,16 @@ WIZ_VALUE_PROMPT = {
     "dep_pct": "Nhập <b>% tặng thêm</b> trên giá trị nạp (1–200). Ví dụ: <code>10</code>",
     "money": "Nhập <b>số tiền tặng</b> vào số dư. Ví dụ: <code>50000</code> hoặc <code>50k</code>",
 }
-WIZ_ORDER = ["k", "value", "game", "pkg", "min", "secs", "uses", "box"]  # thứ tự các lựa chọn (lùi bước thì xóa từ đó trở đi)
+WIZ_ORDER = ["k", "value", "game", "pkg", "min", "secs", "uses", "count", "box"]  # thứ tự các lựa chọn (lùi bước thì xóa từ đó trở đi)
 WIZ_FIRST_KEY = {
     "pgroup": "k", "ptype": "k", "gtype": "k", "value": "value", "game": "game", "pkg": "pkg",
     "min": "min", "min_c": "min", "dur": "secs", "dur_c": "secs", "uses": "uses", "uses_c": "uses", "box": "box",
+    "hours": "pkg", "hours_c": "pkg", "count": "count", "count_c": "count",
 }
 WIZ_CMD_STEP = {  # nút nào chỉ có tác dụng ở bước nào (chặn bấm nhầm nút của tin cũ)
     "pg": ("pgroup",), "t": ("ptype", "gtype"), "g": ("game",), "k": ("pkg",), "m": ("min",), "mc": ("min",),
     "d": ("dur",), "dc": ("dur",), "u": ("uses",), "uc": ("uses",), "x": ("box",), "cc": ("confirm",), "ok": ("confirm",),
+    "h": ("hours",), "hc": ("hours",), "n": ("count",), "nc": ("count",),
 }
 
 
@@ -6058,15 +6289,30 @@ def promo_list_screen():
 
 
 def gift_list_screen():
-    rows = db.execute("SELECT * FROM giftcodes ORDER BY created DESC LIMIT 8").fetchall()
+    rows = db.execute("SELECT * FROM giftcodes WHERE batch IS NULL ORDER BY created DESC LIMIT 6").fetchall()
+    lots = db.execute(
+        "SELECT batch, kind, amount, game, pkg_code, max_uses, COUNT(*) n, "
+        "SUM(CASE WHEN used_count>0 THEN 1 ELSE 0 END) used, SUM(CASE WHEN used_count<max_uses THEN 1 ELSE 0 END) free, MIN(created) c "
+        "FROM giftcodes WHERE batch IS NOT NULL GROUP BY batch ORDER BY c DESC LIMIT 4"
+    ).fetchall()
     out = [
+        f"📦 <code>#{l['batch']}</code> · <b>{l['n']}</b> mã · {gift_reward_text(l)} · đã dùng <b>{l['used']}/{l['n']}</b> mã · còn lượt <b>{l['free']}</b>"
+        for l in lots
+    ]
+    out += [
         f"🎟 <code>{esc(g['code'])}</code> · {gift_reward_text(g)} · đã nhập <b>{g['used_count']}/{g['max_uses']}</b>"
         for g in rows
     ]
     body = "\n".join(out) if out else "<i>Chưa có gifcode nào.</i>"
-    text = f"🎟 <b>DANH SÁCH GIFCODE</b>\n{LINE}\n{body}\n{LINE}\n<i>Hiển thị 8 mã mới nhất. Chạm vào mã để sao chép.</i>"
+    text = (
+        f"🎟 <b>DANH SÁCH GIFCODE</b>\n{LINE}\n{body}\n{LINE}\n"
+        f"<i>📦 = lô tạo hàng loạt (4 lô mới nhất) · 🎟 = mã lẻ (6 mã mới nhất). Chạm vào mã để sao chép.</i>"
+    )
+    btns = []
+    for l in lots:
+        btns.append([B(f"📄 Xuất mã còn lượt #{l['batch']}", callback_data=f"adm:gbx:{l['batch']}"), B(f"🗑 Xóa lô #{l['batch']}", callback_data=f"adm:gbd:{l['batch']}")])
     dels = [B(f"🗑 {g['code']}", callback_data=f"adm:gd:{g['code']}") for g in rows if len(g["code"]) <= 40]
-    btns = [dels[i : i + 2] for i in range(0, len(dels), 2)]
+    btns += [dels[i : i + 2] for i in range(0, len(dels), 2)]
     btns.append([B("🎁 Tạo Gifcode", callback_data="aw:gift")])
     btns.append([B("⬅️ Bảng admin", callback_data="adm")])
     return text, K(btns)
@@ -6119,7 +6365,9 @@ def wiz_lines(w):
     if "secs" in w:
         out.append("• Thời hạn: <b>" + (fmt_span(w["secs"]) if w["secs"] else "không giới hạn") + "</b>")
     if w.get("uses"):
-        out.append(f"• Số lượng nhập: <b>{w['uses']}</b> lượt")
+        out.append(f"• Số lượng nhập: <b>{w['uses']}</b> lượt" + (" / mã" if (w.get("count") or 1) > 1 else ""))
+    if w.get("count"):
+        out.append(f"• Số mã tạo: <b>{w['count']}</b> mã" + (" (hàng loạt)" if w["count"] > 1 else ""))
     if "box" in w:
         out.append("• Đăng gifcode lên box: <b>" + ("có" if w["box"] else "không") + "</b>")
     return "\n".join(out) + "\n\n" if out else ""
@@ -6184,7 +6432,18 @@ def wiz_render(ctx, chat, mid, uid=None):
         btns = [B(pkg_label(c), callback_data=f"aw:k:{c}") for c in codes]
         rows = [[B("📦 Tất cả gói", callback_data="aw:k:*")]] if is_promo else []
         rows += [btns[i : i + 3] for i in range(0, len(btns), 3)]
+        if not is_promo:  # gifcode tặng key: ngoài gói theo ngày còn tặng được key theo GIỜ
+            rows.append([B(f"⏱ Tặng theo GIỜ (1 – {GIFT_HOURS_MAX} giờ)", callback_data="aw:k:h")])
         return head + "Chọn <b>gói</b> áp dụng 👇", K(rows + [nav])
+    if step == "hours":
+        rows = [
+            [B(f"{n} giờ", callback_data=f"aw:h:{n}") for n in (1, 3, 6)],
+            [B(f"{n} giờ", callback_data=f"aw:h:{n}") for n in (12, 24, 48)],
+            [B("✏️ Nhập số giờ khác", callback_data="aw:hc")],
+        ]
+        return head + "⏱ Key tặng dài bao nhiêu <b>giờ</b>? 👇\n<i>Hạn tính từ lần dùng đầu tiên của khách.</i>", K(rows + [nav])
+    if step == "hours_c":
+        return ask(f"Nhập <b>số giờ</b> của key tặng (1 – {GIFT_HOURS_MAX}). Ví dụ: <code>2</code>")
     if step == "min":
         rows = [
             [B("Không tối thiểu", callback_data="aw:m:0")],
@@ -6206,11 +6465,25 @@ def wiz_render(ctx, chat, mid, uid=None):
     if step == "uses":
         rows = [
             [B(str(n), callback_data=f"aw:u:{n}") for n in (1, 5, 10)],
-            [B(str(n), callback_data=f"aw:u:{n}") for n in (50, 100)] + [B("✏️ Nhập số khác", callback_data="aw:uc")],
+            [B(str(n), callback_data=f"aw:u:{n}") for n in (50, 100, 500)],
+            [B("1000", callback_data="aw:u:1000"), B("✏️ Nhập số khác", callback_data="aw:uc")],
         ]
-        return head + "<b>Số lượng</b>: gifcode cho nhập tối đa bao nhiêu lần? (mỗi khách chỉ nhập 1 lần / mã) 👇", K(rows + [nav])
+        return head + "<b>Số lượng</b>: mỗi gifcode cho nhập tối đa bao nhiêu lần? (mỗi khách chỉ nhập 1 lần / mã) 👇", K(rows + [nav])
     if step == "uses_c":
         return ask("Nhập số lượng được nhập (1 – 100000). Ví dụ: <code>30</code>")
+    if step == "count":
+        rows = [
+            [B(str(n), callback_data=f"aw:n:{n}") for n in (1, 5, 10)],
+            [B(str(n), callback_data=f"aw:n:{n}") for n in (20, 50, 100)],
+            [B("200", callback_data="aw:n:200"), B("✏️ Nhập số khác", callback_data="aw:nc")],
+        ]
+        return head + (
+            "🎟 <b>Tạo bao nhiêu gifcode?</b>\n"
+            "<i>1 = một mã (được đặt mã riêng / đăng box). Từ 2 trở lên = tạo HÀNG LOẠT mã ngẫu nhiên, "
+            "bot gửi danh sách + file .txt để bạn copy phát cho khách.</i> 👇"
+        ), K(rows + [nav])
+    if step == "count_c":
+        return ask(f"Nhập <b>số gifcode</b> muốn tạo (1 – {GIFT_BULK_MAX}). Ví dụ: <code>50</code>")
     if step == "box":
         warn = (
             ""
@@ -6245,13 +6518,23 @@ def wiz_render(ctx, chat, mid, uid=None):
     else:
         w.setdefault("code", gen_code())
         gft = {"kind": w["k"], "amount": w.get("value", 0), "game": w.get("game"), "pkg_code": w.get("pkg")}
-        body = (
-            f"🎟 Mã: <code>{esc(w['code'])}</code>\n"
-            f"Phần thưởng: {gift_reward_text(gft)}\n"
-            f"🔢 Số lượng nhập: <b>{w.get('uses', 1)}</b> lượt (mỗi khách 1 lần)\n\n"
-            f"<i>Khách nhập mã ở mục Nạp Tiền / Mua Key → 🎁 Nhập Gifcode.</i>"
-        )
-        rows = [[B("✅ Tạo gifcode", callback_data="aw:ok"), B("✏️ Đặt mã riêng", callback_data="aw:cc")]]
+        cnt = int(w.get("count") or 1)
+        if cnt > 1:
+            body = (
+                f"📦 Tạo <b>{cnt}</b> gifcode ngẫu nhiên (1 lô)\n"
+                f"Phần thưởng mỗi mã: {gift_reward_text(gft)}\n"
+                f"🔢 Mỗi mã nhập tối đa: <b>{w.get('uses', 1)}</b> lượt (mỗi khách 1 lần / mã)\n\n"
+                f"<i>Bot gửi danh sách mã + file .txt. Gifcode hàng loạt không đăng lên box.</i>"
+            )
+            rows = [[B(f"✅ Tạo {cnt} gifcode", callback_data="aw:ok")]]
+        else:
+            body = (
+                f"🎟 Mã: <code>{esc(w['code'])}</code>\n"
+                f"Phần thưởng: {gift_reward_text(gft)}\n"
+                f"🔢 Số lượng nhập: <b>{w.get('uses', 1)}</b> lượt (mỗi khách 1 lần)\n\n"
+                f"<i>Khách nhập mã ở mục Nạp Tiền / Mua Key → 🎁 Nhập Gifcode.</i>"
+            )
+            rows = [[B("✅ Tạo gifcode", callback_data="aw:ok"), B("✏️ Đặt mã riêng", callback_data="aw:cc")]]
     return f"{head}📝 <b>XÁC NHẬN</b>\n{body}", K(rows + [nav])
 
 
@@ -6283,6 +6566,11 @@ def wiz_apply(ctx, w, cmd, arg):
             return "Game không tồn tại."
         wiz_go(ctx, "pkg")
     elif cmd == "k":
+        if arg == "h":  # gifcode tặng key theo GIỜ
+            if is_promo:
+                return "Lựa chọn không hợp lệ."
+            wiz_go(ctx, "hours")
+            return
         if arg == "*":
             if not is_promo:
                 return "Gifcode tặng key phải chọn 1 gói cụ thể."
@@ -6310,13 +6598,27 @@ def wiz_apply(ctx, w, cmd, arg):
         wiz_go(ctx, "confirm")
     elif cmd == "dc":
         wiz_go(ctx, "dur_c")
+    elif cmd == "h":
+        if is_promo or not arg.isdigit() or not 1 <= int(arg) <= GIFT_HOURS_MAX:
+            return "Lựa chọn không hợp lệ."
+        w["pkg"] = f"{int(arg)}h"
+        wiz_go(ctx, "uses")
+    elif cmd == "hc":
+        wiz_go(ctx, "hours_c")
     elif cmd == "u":
         if not arg.isdigit() or not 1 <= int(arg) <= 100000:
             return "Lựa chọn không hợp lệ."
         w["uses"] = int(arg)
-        wiz_go(ctx, "box")
+        wiz_go(ctx, "count")
     elif cmd == "uc":
         wiz_go(ctx, "uses_c")
+    elif cmd == "n":
+        if not arg.isdigit() or not 1 <= int(arg) <= GIFT_BULK_MAX:
+            return "Lựa chọn không hợp lệ."
+        w["count"] = int(arg)
+        wiz_go(ctx, "box" if w["count"] == 1 else "confirm")  # hàng loạt: không hỏi đăng box
+    elif cmd == "nc":
+        wiz_go(ctx, "count_c")
     elif cmd == "x":  # chọn có đăng gifcode lên box hay không
         if arg not in ("0", "1"):
             return "Lựa chọn không hợp lệ."
@@ -6353,11 +6655,23 @@ async def wiz_text(ctx, st, text):
             err = "⚠️ <b>Thời hạn không hợp lệ.</b> Ví dụ: <code>12h</code>, <code>2d</code>."
         else:
             w["secs"], nxt = v, "confirm"
+    elif step == "hours_c":
+        m = re.fullmatch(r"([0-9]{1,4})\s*h?", text.lower())
+        if m and 1 <= int(m.group(1)) <= GIFT_HOURS_MAX:
+            w["pkg"], nxt = f"{int(m.group(1))}h", "uses"
+        else:
+            err = f"⚠️ <b>Số giờ không hợp lệ.</b> Nhập số từ 1 đến {GIFT_HOURS_MAX}."
     elif step == "uses_c":
         if re.fullmatch(r"[0-9]{1,6}", text) and 1 <= int(text) <= 100000:
-            w["uses"], nxt = int(text), "box"
+            w["uses"], nxt = int(text), "count"
         else:
             err = "⚠️ <b>Số lượng không hợp lệ.</b> Nhập số từ 1 đến 100000."
+    elif step == "count_c":
+        if re.fullmatch(r"[0-9]{1,4}", text) and 1 <= int(text) <= GIFT_BULK_MAX:
+            w["count"] = int(text)
+            nxt = "box" if w["count"] == 1 else "confirm"
+        else:
+            err = f"⚠️ <b>Số gifcode không hợp lệ.</b> Nhập số từ 1 đến {GIFT_BULK_MAX}."
     elif step == "code_c":
         code = text.upper()
         if re.fullmatch(r"[A-Z0-9_-]{4,20}", code):
@@ -6393,6 +6707,23 @@ async def wiz_finish(q, ctx, w, uid):
     else:
         if "uses" not in w or (w["k"] == "key" and not (w.get("game") and w.get("pkg"))) or (w["k"] != "key" and "value" not in w):
             return "Thiếu thông tin, hãy tạo lại."
+        if w["k"] == "key" and pkg_hours(w.get("pkg")) and not 1 <= pkg_hours(w["pkg"]) <= GIFT_HOURS_MAX:
+            return "Số giờ không hợp lệ, hãy tạo lại."
+        cnt = int(w.get("count") or 1)
+        if cnt > 1:  # tạo HÀNG LOẠT: mã ngẫu nhiên, gửi danh sách + file .txt
+            batch, codes = create_gift_batch(uid, w["k"], w.get("value", 0), w.get("game"), w.get("pkg"), w["uses"], cnt)
+            ctx.user_data.pop("wiz", None)
+            gft = {"kind": w["k"], "amount": w.get("value", 0), "game": w.get("game"), "pkg_code": w.get("pkg")}
+            await show(
+                q, ctx,
+                f"🎁 <b>ĐÃ TẠO {len(codes)} GIFCODE</b> · lô <code>#{batch}</code>\n{LINE}\n"
+                f"Phần thưởng mỗi mã: {gift_reward_text(gft)}\n"
+                f"🔢 Mỗi mã nhập tối đa: <b>{w['uses']}</b> lượt\n\n"
+                f"<i>Danh sách mã gửi ngay bên dưới. Xem / xuất / xóa lô ở 🎟 DS Gifcode.</i>",
+                K([[B("🎁 Tạo thêm", callback_data="aw:gift"), B("🎟 DS Gifcode", callback_data="adm:gifts")], [B("🛠 Bảng admin", callback_data="adm")]]),
+            )
+            await send_gift_batch(ctx.bot, q.message.chat_id, batch, codes, gft, w["uses"])
+            return
         g = create_gift(uid, w["k"], w.get("value", 0), w.get("game"), w.get("pkg"), w["uses"], w["code"])
         if not g:
             return "❌ Mã này đã tồn tại. Bấm ✏️ Đặt mã riêng để đổi mã khác."
@@ -6741,7 +7072,7 @@ def cm_found_screen(found):
 def _left_txt(it):
     if it["act"] is True:
         return f"còn {fmt_left(it['left'])}"
-    return "chưa kích hoạt" if it["act"] is False else f"{it['days']} ngày (tính từ lần dùng đầu)"
+    return "chưa kích hoạt" if it["act"] is False else f"{dur_lbl(it['days'], it['pkg'])} (tính từ lần dùng đầu)"
 
 
 def cm_card(tid, edit=False):
@@ -7231,6 +7562,32 @@ async def admin_route(q, ctx, data, uid):
             db.execute("DELETE FROM giftcode_uses WHERE code=?", (code,))
         await show(q, ctx, *gift_list_screen())
         return
+    if data.startswith(("adm:gbx:", "adm:gbd:")):  # lô gifcode hàng loạt: xuất mã còn lượt / xóa cả lô
+        if not has_perm(uid, "gift"):
+            return "⛔ Bạn chưa được cấp quyền tạo / xóa gifcode."
+        batch = data[8:]
+        if not re.fullmatch(r"[0-9A-F]{6}", batch):
+            return
+        if data.startswith("adm:gbd:"):
+            codes = [r["code"] for r in db.execute("SELECT code FROM giftcodes WHERE batch=?", (batch,))]
+            with tx() as c:
+                for code in codes:
+                    c.execute("DELETE FROM giftcode_uses WHERE code=?", (code,))
+                c.execute("DELETE FROM giftcodes WHERE batch=?", (batch,))
+            await show(q, ctx, *gift_list_screen())
+            return f"~🗑 Đã xóa lô #{batch} ({len(codes)} mã)"
+        codes = [r["code"] for r in db.execute("SELECT code FROM giftcodes WHERE batch=? AND used_count<max_uses ORDER BY created, rowid", (batch,))]
+        if not codes:
+            return "Lô này không còn mã nào còn lượt."
+        try:
+            await ctx.bot.send_document(
+                chat, document=io.BytesIO(("\n".join(codes) + "\n").encode("utf-8")), filename=f"gifcode_{batch}_conluot.txt",
+                caption=f"📄 {len(codes)} mã còn lượt · lô #{batch}",
+            )
+        except TelegramError as e:
+            log.warning("Xuất lô gifcode %s lỗi: %s", batch, e)
+            return "⚠️ Gửi file lỗi, thử lại."
+        return f"~📄 Đã gửi {len(codes)} mã còn lượt"
 
 
 # ============================== LỆNH ==============================
@@ -7265,6 +7622,8 @@ def admin_help(uid):
             "<code>/gifcode keyflat 5000 [lượt] [MÃ]</code>\n   giảm 5.000đ giá key\n"
             "<code>/gifcode money 50000 [lượt] [MÃ]</code>\n   tặng tiền vào số dư\n"
             "<code>/gifcode key lc79 30d [lượt] [MÃ]</code>\n   tặng 1 key (game · gói: 1d 3d 7d 30d 60d 90d) — key do sunviw sinh\n"
+            "<code>/gifcode key lc79 6h [lượt] [MÃ]</code>\n   tặng 1 key theo GIỜ (1h – 720h)\n"
+            "<code>/gifcode key lc79 6h 1 x50</code>\n   tạo HÀNG LOẠT 50 mã ngẫu nhiên (xN, tối đa 500) + file .txt\n"
             "<i>Thêm <code>box</code> ở CUỐI lệnh để đăng gifcode lên box, vd: <code>/gifcode money 50000 10 box</code></i>"
         )
     out.append("<code>/game</code> | <code>/stock</code>  xem trạng thái từng game (online / OFF bàn nào) &amp; giá gói")
@@ -7344,15 +7703,32 @@ async def cmd_gifcode(update, ctx):
     to_box = bool(a) and a[-1].lower() == "box"  # từ khóa "box" ở cuối lệnh = đăng gifcode lên box (mã gifcode tối thiểu 4 ký tự nên không trùng)
     if to_box:
         a = a[:-1]
+    cnt = 1  # xN ở bất kỳ vị trí sau tham số đầu = tạo HÀNG LOẠT N mã ngẫu nhiên
+    for i, t in enumerate(a[1:], 1):
+        mx = re.fullmatch(r"[xX]([0-9]{1,4})", t)
+        if mx:
+            cnt = int(mx.group(1))
+            a = a[:i] + a[i + 1 :]
+            break
     try:
+        if not 1 <= cnt <= GIFT_BULK_MAX:
+            raise ValueError
         kind = GIFT_KINDS[a[0].lower()]
         game = pkg = None
         value = 0
         if kind == "key":
             game, pkg, rest = a[1].lower(), a[2].lower(), a[3:]
-            if not db.execute(
-                "SELECT 1 FROM packages p JOIN games g ON g.code=p.game AND g.api=1 WHERE p.game=? AND p.code=?", (game, pkg)
-            ).fetchone():
+            hrs = pkg_hours(pkg)
+            if hrs:  # key tặng theo GIỜ (vd 6h)
+                if hrs > GIFT_HOURS_MAX:
+                    await update.message.reply_text(f"❌ Tối đa {GIFT_HOURS_MAX} giờ / key. Muốn dài hơn dùng gói ngày (vd 30d).")
+                    return
+                ok_pkg = db.execute("SELECT 1 FROM games WHERE code=? AND api=1", (game,)).fetchone()
+            else:
+                ok_pkg = db.execute(
+                    "SELECT 1 FROM packages p JOIN games g ON g.code=p.game AND g.api=1 WHERE p.game=? AND p.code=?", (game, pkg)
+                ).fetchone()
+            if not ok_pkg:
                 await update.message.reply_text("❌ Game / gói không tồn tại. Xem /game")
                 return
         else:
@@ -7362,10 +7738,15 @@ async def cmd_gifcode(update, ctx):
             rest = a[2:]
         uses = int(rest[0]) if rest else 1
         code = rest[1].upper() if len(rest) > 1 else gen_code()
-        if uses < 1 or not re.fullmatch(r"[A-Z0-9_-]{4,20}", code):
+        if uses < 1 or not re.fullmatch(r"[A-Z0-9_-]{4,20}", code) or (cnt > 1 and len(rest) > 1):
             raise ValueError
     except (KeyError, IndexError, ValueError):
         await update.message.reply_text(GIFT_USAGE)
+        return
+    if cnt > 1:  # hàng loạt: mã ngẫu nhiên, gửi danh sách + file .txt (không đăng box)
+        batch, codes = create_gift_batch(uid, kind, value, game, pkg, uses, cnt)
+        gft = {"kind": kind, "amount": value, "game": game, "pkg_code": pkg}
+        await send_gift_batch(ctx.bot, update.effective_chat.id, batch, codes, gft, uses)
         return
     g = create_gift(uid, kind, value, game, pkg, uses, code)
     if not g:
