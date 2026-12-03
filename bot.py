@@ -4786,6 +4786,93 @@ async def tool_advance(ctx, ses, t, uid, q=None, note=""):
     return await tool_run(ctx, ses, t, uid, main[0]["key"] if main else None, q)
 
 
+_VERDICT_KEY = re.compile(r"\b(vote|ket luan|chot|tong hop|tong ket)\b")  # dòng chốt của tool
+_VERDICT_BAD = re.compile(r"\b(bam|nhap|khi co)\b")  # "khi có kết quả bấm TÀI / XỈU..." là hướng dẫn, KHÔNG phải kết luận
+_ARROW = re.compile(r"(?:→|->|=>|:)\s*(?:du doan\s*)?(tai|xiu)\b[^a-z]{0,15}$")  # "... → TÀI", "Dự đoán: XỈU (6/9)"
+_DIRECT = re.compile(r"^[^a-z0-9]*(?:du doan|ket luan|chot)\b[^a-z0-9]*(?:phien\s*\d+[^a-z0-9]*)?(tai|xiu)\b[^a-z]{0,15}$")
+
+
+def _verdict_counts(n):
+    """Dòng có số phiếu cả 2 bên (\"TÀI 6 / XỈU 3\", \"6 TÀI - 3 XỈU\") -> bên nhiều phiếu hơn; hòa / không rõ -> None."""
+    n = re.sub(r"\b\d+\s*(?:logic|l)\b", " ", n)  # "9 logic" là số logic, không phải phiếu
+    cnt = {}
+    for m in re.finditer(r"(\d+)\s*(tai|xiu)\b", n):
+        cnt.setdefault(m.group(2), int(m.group(1)))
+    if len(cnt) < 2:
+        cnt = {}
+        for m in re.finditer(r"\b(tai|xiu)\b\s*[:=\-x]?\s*(\d+)", n):
+            cnt.setdefault(m.group(1), int(m.group(2)))
+    if len(cnt) == 2 and cnt["tai"] != cnt["xiu"]:
+        return max(cnt, key=cnt.get)
+    return None
+
+
+def tool_verdict(text):
+    """Lấy KẾT LUẬN 'TÀI' / 'XỈU' từ chữ tool in ra (dòng 'Vote ... → TÀI', 'Dự đoán: XỈU'...). Không chắc -> None
+    (khi đó bot hiện nguyên văn như cũ, không đoán bừa). Các dòng chi tiết từng logic [L1] ... → TÀI không bao giờ được lấy."""
+    N = [_nrm(x.strip()) for x in str(text or "").splitlines() if x.strip()]
+
+    def ok_line(n):
+        return not _VERDICT_BAD.search(n) and "?" not in n
+
+    def name(s):
+        return "TÀI" if s == "tai" else "XỈU"
+
+    idx = next((i for i in range(len(N) - 1, -1, -1) if _VERDICT_KEY.search(N[i]) and ok_line(N[i])), None)
+    if idx is not None:
+        n = N[idx]  # trên chính dòng chốt: mũi tên · chỉ 1 bên xuất hiện · số phiếu
+        m = _ARROW.search(n)
+        if m:
+            return name(m.group(1))
+        sides = set(re.findall(r"\b(tai|xiu)\b", n))
+        if len(sides) == 1:
+            return name(sides.pop())
+        s = _verdict_counts(n) if len(sides) == 2 else None
+        if s:
+            return name(s)
+        for n in N[idx + 1: idx + 4]:  # dòng ngay sau: chỉ nhận mũi tên / "dự đoán: X" / số phiếu cả 2 bên, KHÔNG nhận dòng chỉ nhắc 1 bên
+            if not ok_line(n):
+                continue
+            m = _ARROW.search(n) or _DIRECT.match(n)
+            if m:
+                return name(m.group(1))
+            s = _verdict_counts(n)
+            if s:
+                return name(s)
+        return None
+    for n in N[-8:]:
+        m = _DIRECT.match(n) if ok_line(n) else None
+        if m:
+            return name(m.group(1))
+    return None
+
+
+def tool_compact(t, ses, text):
+    """Màn gọn: chỉ Phiên · MD5 · Dự đoán. None nếu không tách được kết luận chắc chắn."""
+    side = tool_verdict(text)
+    if not side:
+        return None
+    sv = tool_session_value(t, ses)
+    if not sv:
+        m = re.search(r"phien\s*:?\s*#?(\d+)", _nrm(text))
+        sv = m.group(1) if m else ""
+    md5 = ""
+    for f in tool_schema(t).get("fields") or []:
+        if _tool_is_md5_field(f):
+            md5 = str(ses["vals"].get(f["key"]) or "").strip()
+            break
+    if not md5:
+        m = re.search(r"\b[0-9a-fA-F]{32}\b", text)
+        md5 = m.group(0) if m else ""
+    out = ["🎯 <b>DỰ ĐOÁN</b>"]
+    if sv:
+        out.append(f"📌 Phiên: <code>{esc(_short(sv, 24))}</code>")
+    if md5:
+        out.append(f"🔑 MD5: <code>{esc(_short(md5, 64))}</code>")
+    out.append(f"🔮 Dự đoán: <b>{side}</b>")
+    return "\n".join(out)
+
+
 def tool_session_value(t, ses):
     """Số phiên khách đã nhập (ô có nhãn 'phiên' / 'session'), để ghi vào dòng dự đoán."""
     for f in tool_schema(t).get("fields") or []:
@@ -4805,10 +4892,13 @@ def tool_result_view(t, ses, res, uid):
             body = ["⚠️ Tool đang tạm thời không chạy được, vui lòng báo admin."]
     else:
         text = (res.get("text") or "").strip()
-        if text:
+        compact = tool_compact(t, ses, text) if text else None
+        if compact:  # tách được kết luận -> bỏ hết đoạn phân tích dài, chỉ giữ Phiên · MD5 · Dự đoán
+            body.append(compact)
+        elif text:  # không chắc kết luận nằm ở đâu -> hiện nguyên văn (không đoán bừa)
             sv = tool_session_value(t, ses)
             body.append("🎯 <b>DỰ ĐOÁN" + (f" PHIÊN <code>{esc(_short(sv, 24))}</code>" if sv else "") + "</b>\n" + esc(text[:3500]))
-        for a in res.get("alerts") or []:
+        for a in ([] if compact else (res.get("alerts") or [])):
             body.append("💬 Tool báo: " + esc(_short(a, 300)))
         if not text and not res.get("alerts"):
             body.append("⚠️ Tool chưa trả về kết quả. Hãy nhập tiếp hoặc kiểm tra lại dữ liệu.")
