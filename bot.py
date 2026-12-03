@@ -4527,7 +4527,7 @@ def _nrm(s):
 
 
 def tool_fb_kind(text):
-    """Nút của tool có phải nút báo Đúng / Sai không? -> 'ok' | 'bad' | None. Chỉ nhận chữ ngắn BẮT ĐẦU bằng từ khóa
+    """Nút của tool có phải nút báo Đúng / Sai (hoặc nút kết quả thật TÀI / XỈU) không? -> 'ok' | 'bad' | 'tai' | 'xiu' | None. Chỉ nhận chữ ngắn BẮT ĐẦU bằng từ khóa
     (\"Đúng\", \"Sai rồi\", \"Dự đoán đúng\", \"✅\"), nên \"Xóa nội dung\" hay \"Dự đoán\" không bị nhầm."""
     raw = str(text or "")
     toks = re.findall(r"[a-z0-9]+", _nrm(raw))
@@ -4539,7 +4539,11 @@ def tool_fb_kind(text):
         toks.pop(0)
     if not toks or len(toks) > 2:
         return None
-    return "ok" if toks[0] in TOOL_FB_POS else ("bad" if toks[0] in TOOL_FB_NEG else None)
+    if toks[0] in TOOL_FB_POS:
+        return "ok"
+    if toks[0] in TOOL_FB_NEG:
+        return "bad"
+    return toks[0] if len(toks) == 1 and toks[0] in ("tai", "xiu") else None  # nút KẾT QUẢ THẬT: tool tự chấm đúng / sai
 
 
 def tool_acts(t, ses):
@@ -4557,7 +4561,7 @@ def tool_act_rows(acts, fb=False):
         if bool(kind) != fb:
             continue
         label = re.sub(r"^[^\w]+", "", str(a.get("text") or "")).strip() or str(a.get("text") or "")
-        icon = {"ok": "✅", "bad": "❌"}.get(kind, "▶️")
+        icon = {"ok": "✅", "bad": "❌", "tai": "🎲", "xiu": "🎲"}.get(kind, "▶️")
         btns.append(B(f"{icon} {_short(label, 28)}", callback_data=f"tla:{k}"))
     return [btns[j:j + 2] for j in range(0, len(btns), 2)]
 
@@ -4788,8 +4792,9 @@ async def tool_advance(ctx, ses, t, uid, q=None, note=""):
 
 _VERDICT_KEY = re.compile(r"\b(vote|ket luan|chot|tong hop|tong ket)\b")  # dòng chốt của tool
 _VERDICT_BAD = re.compile(r"\b(bam|nhap|khi co)\b")  # "khi có kết quả bấm TÀI / XỈU..." là hướng dẫn, KHÔNG phải kết luận
-_ARROW = re.compile(r"(?:→|->|=>|:)\s*(?:du doan\s*)?(tai|xiu)\b[^a-z]{0,15}$")  # "... → TÀI", "Dự đoán: XỈU (6/9)"
-_DIRECT = re.compile(r"^[^a-z0-9]*(?:du doan|ket luan|chot)\b[^a-z0-9]*(?:phien\s*\d+[^a-z0-9]*)?(tai|xiu)\b[^a-z]{0,15}$")
+_ARROW = re.compile(r"(?:→|->|=>|:)\s*(?:du doan\s*)?(tai|xiu|skip)\b[^a-z]{0,15}$")  # "... → TÀI", "Dự đoán: XỈU (6/9)"
+_DIRECT = re.compile(r"^[^a-z0-9]*(?:du doan|ket luan|chot)\b[^a-z0-9]*(?:phien\s*\d+[^a-z0-9]*)?(tai|xiu|skip)\b[^a-z]{0,15}$")
+_STAND = re.compile(r"^[^a-z0-9]*(tai|xiu|skip)[^a-z0-9]*$")  # dòng chỉ có đúng 1 chữ TÀI / XỈU / SKIP (ô kết quả lớn của tool)
 
 
 def _verdict_counts(n):
@@ -4816,7 +4821,7 @@ def tool_verdict(text):
         return not _VERDICT_BAD.search(n) and "?" not in n
 
     def name(s):
-        return "TÀI" if s == "tai" else "XỈU"
+        return {"tai": "TÀI", "xiu": "XỈU", "skip": "SKIP"}[s]
 
     idx = next((i for i in range(len(N) - 1, -1, -1) if _VERDICT_KEY.search(N[i]) and ok_line(N[i])), None)
     if idx is not None:
@@ -4824,10 +4829,10 @@ def tool_verdict(text):
         m = _ARROW.search(n)
         if m:
             return name(m.group(1))
-        sides = set(re.findall(r"\b(tai|xiu)\b", n))
+        sides = set(re.findall(r"\b(tai|xiu|skip)\b", n))
         if len(sides) == 1:
             return name(sides.pop())
-        s = _verdict_counts(n) if len(sides) == 2 else None
+        s = _verdict_counts(n) if sides == {"tai", "xiu"} else None
         if s:
             return name(s)
         for n in N[idx + 1: idx + 4]:  # dòng ngay sau: chỉ nhận mũi tên / "dự đoán: X" / số phiếu cả 2 bên, KHÔNG nhận dòng chỉ nhắc 1 bên
@@ -4839,12 +4844,12 @@ def tool_verdict(text):
             s = _verdict_counts(n)
             if s:
                 return name(s)
-        return None
     for n in N[-8:]:
         m = _DIRECT.match(n) if ok_line(n) else None
         if m:
             return name(m.group(1))
-    return None
+    stand = {m.group(1) for m in (_STAND.match(n) for n in N) if m}  # không có dòng chốt: lấy ô kết quả lớn, nếu chỉ có 1 giá trị
+    return name(stand.pop()) if len(stand) == 1 else None
 
 
 def tool_compact(t, ses, text):
@@ -4869,7 +4874,7 @@ def tool_compact(t, ses, text):
         out.append(f"📌 Phiên: <code>{esc(_short(sv, 24))}</code>")
     if md5:
         out.append(f"🔑 MD5: <code>{esc(_short(md5, 64))}</code>")
-    out.append(f"🔮 Dự đoán: <b>{side}</b>")
+    out.append(f"🔮 Dự đoán: <b>{side}</b>" + (" <i>(bỏ qua phiên này)</i>" if side == "SKIP" else ""))
     return "\n".join(out)
 
 
@@ -4916,7 +4921,11 @@ def tool_result_view(t, ses, res, uid):
     fb_rows = tool_act_rows(acts, fb=True) if res.get("ok") else []
     rows = []
     if fb_rows:
-        body.append("👇 <b>Ván này dự đoán đúng hay sai?</b> Chọn xong bot lưu lại và quay về màn nhập ván mới.")
+        kinds = {tool_fb_kind(a.get("text")) for a in acts}
+        if kinds & {"tai", "xiu"} and not kinds & {"ok", "bad"}:
+            body.append("👇 <b>Có kết quả thật thì bấm TÀI / XỈU</b> để tool chấm đúng / sai. Bot lưu lại và quay về màn nhập ván mới.")
+        else:
+            body.append("👇 <b>Ván này dự đoán đúng hay sai?</b> Chọn xong bot lưu lại và quay về màn nhập ván mới.")
         rows += fb_rows
         if fields:
             rows.append([B("⏭ Bỏ qua, nhập ván tiếp", callback_data="tlm")])
@@ -4960,11 +4969,17 @@ async def tool_run(ctx, ses, t, uid, action, q=None, fb=None):
         res = await tool_node(req, TOOL_TIMEOUT + len(ses["hist"]) // 2)
         if res.get("ok"):
             ses["hist"].append({"values": dict(ses["vals"]), "action": action, "text": atext, "fb": fb})
-            if fb:  # khách báo đúng / sai -> cộng thống kê
-                ses.setdefault("tally", {})[fb] = int(ses.get("tally", {}).get(fb, 0)) + 1
+            if fb:  # khách báo đúng / sai (hoặc kết quả thật) -> cộng thống kê
+                key = fb
+                if fb in ("tai", "xiu"):  # kết quả thật: đúng nếu trùng dự đoán; dự đoán SKIP / không rõ thì không tính
+                    key = ("ok" if ses.get("pred") == ("TÀI" if fb == "tai" else "XỈU") else "bad") if ses.get("pred") in ("TÀI", "XỈU") else None
+                ses["fb_key"] = key
+                if key:
+                    ses.setdefault("tally", {})[key] = int(ses.get("tally", {}).get(key, 0)) + 1
             else:
                 ses["main"] = action
                 ses["rounds"] = int(ses.get("rounds") or 0) + 1
+                ses["pred"] = tool_verdict(res.get("text") or "")  # để đối chiếu khi khách bấm kết quả thật
             if isinstance(res.get("actions"), list):  # runner riêng (TOOL_RUNNER) không trả -> giữ nút theo file
                 ses["acts"] = res["actions"]
             w = res.get("waiting")
@@ -4982,7 +4997,13 @@ async def tool_run(ctx, ses, t, uid, action, q=None, fb=None):
         if res.get("ok") and fb and fields:
             # khách vừa báo đúng / sai -> đã lưu, về thẳng màn nhập phiên + MD5 để làm ván mới
             ses["i"], ses["vals"], ses["disp"] = 0, {}, {}
-            note = "💾 <b>Đã lưu ván vừa rồi:</b> " + ("✅ Đúng" if fb == "ok" else "❌ Sai")
+            if fb in ("ok", "bad"):
+                note = "💾 <b>Đã lưu ván vừa rồi:</b> " + ("✅ Đúng" if fb == "ok" else "❌ Sai")
+            else:
+                real = "TÀI" if fb == "tai" else "XỈU"
+                k = ses.get("fb_key")
+                note = f"💾 <b>Đã lưu ván vừa rồi:</b> kết quả thật <b>{real}</b>" + (
+                    (" → ✅ Đúng" if k == "ok" else " → ❌ Sai") if k else " <i>(dự đoán SKIP, không tính đúng / sai)</i>")
             if ses.get("wait"):
                 note += "\n" + tool_wait_note(t, ses)
             await tool_render(ctx, ses, t, None, note)
