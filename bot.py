@@ -394,6 +394,7 @@ def pkg_days(code):
 
 GIFT_HOURS_MAX = 720  # gifcode tặng key theo GIỜ: tối đa 720 giờ (30 ngày) — khớp SUNVIW_BOT_GIFT_HOURS_MAX ở server sunviw
 GIFT_BULK_MAX = 500  # tạo hàng loạt: tối đa số mã / 1 lần
+GIFT_CHUNK = 100  # gửi / đăng lô gifcode: tối đa số mã trong 1 tin (tránh vượt giới hạn 4096 ký tự của Telegram)
 
 
 def pkg_hours(code):
@@ -689,7 +690,7 @@ GIFT_USAGE = (
     "<code>/gifcode money 50000 [lượt] [MÃ]</code>  tặng tiền vào số dư\n"
     "<code>/gifcode key lc79 30d [lượt] [MÃ]</code>  tặng 1 key theo NGÀY (sunviw sinh key)\n"
     f"<code>/gifcode key lc79 6h [lượt] [MÃ]</code>  tặng 1 key theo GIỜ (1h – {GIFT_HOURS_MAX}h)\n"
-    f"<code>/gifcode key lc79 6h 1 x50</code>  tạo HÀNG LOẠT 50 mã (xN, tối đa {GIFT_BULK_MAX}) — mã ngẫu nhiên, kèm file .txt\n"
+    f"<code>/gifcode key lc79 6h 1 x50</code>  tạo HÀNG LOẠT 50 mã (xN, tối đa {GIFT_BULK_MAX}) — mã ngẫu nhiên, thêm <code>box</code> cuối lệnh để đăng cả lô lên box\n"
     "<i>lượt = số lượng được nhập / mã (mặc định 1). Hoặc dùng nút trong /admin → Tạo Gifcode.\n"
     "Thêm <code>box</code> ở CUỐI lệnh để đăng gifcode lên box, vd: <code>/gifcode money 50000 10 box</code></i>"
 )
@@ -836,23 +837,44 @@ def create_gift_batch(uid, kind, value, game, pkg, uses, count):
     return batch, codes
 
 
-async def send_gift_batch(bot, chat, batch, codes, gft, uses):
-    """Gửi danh sách mã vừa tạo hàng loạt: vài mã đầu hiện ngay trong tin + file .txt chứa TOÀN BỘ mã."""
-    shown = codes[:20]
-    more = f"\n<i>… và {len(codes) - len(shown)} mã nữa trong file bên dưới.</i>" if len(codes) > len(shown) else ""
-    text = (
-        f"📦 <b>LÔ GIFCODE #{batch}</b> · {len(codes)} mã\n{LINE}\n"
-        f"Phần thưởng mỗi mã: {gift_reward_text(gft)}\n"
-        f"🔢 Mỗi mã nhập tối đa: <b>{uses}</b> lượt (mỗi khách 1 lần / mã)\n{LINE}\n"
-        + "\n".join(f"<code>{c}</code>" for c in shown) + more
-    )
+def gift_batch_msgs(batch, codes, gft, uses, public=False, bot_user=None):
+    """Chia lô gifcode thành các tin (mỗi tin tối đa GIFT_CHUNK mã) -> [text].
+    public=False: bản gửi cho admin · public=True: bản đăng công khai lên box (có hướng dẫn nhập mã ở tin cuối)."""
+    parts = [codes[i : i + GIFT_CHUNK] for i in range(0, len(codes), GIFT_CHUNK)]
+    total = len(parts)
+    where = f"<b>@{esc(bot_user)}</b>" if bot_user else "bot"
+    out = []
+    for n, part in enumerate(parts, 1):
+        title = ("🎁 <b>GIFCODE MỚI</b>" if public else f"📦 <b>LÔ GIFCODE #{batch}</b>") + f" · {len(codes)} mã"
+        if total > 1:
+            title += f" · phần {n}/{total}"
+        lines = [title, LINE]
+        if n == 1:
+            lines += [
+                f"Phần thưởng mỗi mã: {gift_reward_text(gft)}",
+                f"🔢 Mỗi mã nhập tối đa: <b>{uses}</b> lượt (mỗi khách 1 lần / mã)",
+                LINE,
+            ]
+        lines += [f"<code>{c}</code>" for c in part]
+        if public and n == total:
+            lines += [
+                LINE,
+                f"👉 Vào {where} → <b>Nạp Tiền</b> hoặc <b>Mua Key</b> → 🎁 <b>Nhập Gifcode</b>",
+                "⚡ Số lượng có hạn, nhập sớm nhé!",
+            ]
+        out.append("\n".join(lines))
+    return out
+
+
+async def send_gift_batch(bot, chat, batch, codes, gft, uses, kb=None):
+    """Gửi TOÀN BỘ mã của lô cho admin dưới dạng tin nhắn (chạm vào mã để sao chép), không cần file .txt.
+    kb (nếu có) gắn vào tin CUỐI để nút nằm sát dưới danh sách."""
+    msgs = gift_batch_msgs(batch, codes, gft, uses)
     try:
-        await bot.send_message(chat, text)
-        data = ("\n".join(codes) + "\n").encode("utf-8")
-        await bot.send_document(
-            chat, document=io.BytesIO(data), filename=f"gifcode_{batch}.txt",
-            caption=f"📄 {len(codes)} gifcode · lô #{batch}\nMỗi dòng 1 mã — copy gửi cho khách.",
-        )
+        for i, t in enumerate(msgs):
+            if i:
+                await asyncio.sleep(0.4)
+            await bot.send_message(chat, t, reply_markup=kb if i == len(msgs) - 1 else None)
     except TelegramError as e:
         log.warning("Gửi danh sách gifcode lô %s lỗi: %s", batch, e)
 
@@ -897,6 +919,38 @@ async def post_box(bot, text):
 def box_task(ctx, text):
     """Đăng lên box chạy nền, không làm chậm thao tác của khách."""
     ctx.application.create_task(post_box(ctx.bot, text))
+
+
+async def post_box_many(bot, texts):
+    """Đăng lần lượt nhiều tin lên box (cách nhau ~1,2s để không dính giới hạn tốc độ) -> (số tin đã đăng, tổng số tin).
+    Dừng ngay khi 1 tin lỗi để không đăng thiếu giữa chừng mà không biết."""
+    ok = 0
+    for i, t in enumerate(texts):
+        if i:
+            await asyncio.sleep(1.2)
+        if not await post_box(bot, t):
+            break
+        ok += 1
+    return ok, len(texts)
+
+
+def gift_box_note(ok, total):
+    """Câu báo kết quả sau khi đăng lô gifcode lên box."""
+    if total and ok == total:
+        return "📢 Đã đăng cả lô gifcode lên box."
+    if ok:
+        return f"⚠️ Mới đăng được {ok}/{total} tin lên box — kiểm tra quyền gửi tin của bot rồi thử lại ở 🎟 DS Gifcode."
+    return "⚠️ Chưa đăng được lên box (chưa cấu hình FEEDBACK_CHAT_ID / NOTIFY_CHAT_ID, hoặc bot chưa có quyền gửi tin)."
+
+
+def gift_batch_kb(batch, posted=False):
+    """Nút dưới danh sách lô vừa tạo: đăng cả lô lên box (ẩn sau khi đã đăng) · tạo thêm · DS · bảng admin."""
+    rows = [] if posted else [[B("📢 Đăng cả lô lên box", callback_data=f"adm:gbq:{batch}")]]
+    rows += [
+        [B("🎁 Tạo thêm", callback_data="aw:gift"), B("🎟 DS Gifcode", callback_data="adm:gifts")],
+        [B("🛠 Bảng admin", callback_data="adm")],
+    ]
+    return K(rows)
 
 
 def deposit_box_text(name, amount, bonus):
@@ -6306,11 +6360,15 @@ def gift_list_screen():
     body = "\n".join(out) if out else "<i>Chưa có gifcode nào.</i>"
     text = (
         f"🎟 <b>DANH SÁCH GIFCODE</b>\n{LINE}\n{body}\n{LINE}\n"
-        f"<i>📦 = lô tạo hàng loạt (4 lô mới nhất) · 🎟 = mã lẻ (6 mã mới nhất). Chạm vào mã để sao chép.</i>"
+        f"<i>📦 = lô tạo hàng loạt (4 lô mới nhất) · 🎟 = mã lẻ (6 mã mới nhất). Với mỗi lô: 📋 Xem mã còn lượt · 📢 Đăng cả lô lên box · 🗑 Xóa lô.</i>"
     )
     btns = []
     for l in lots:
-        btns.append([B(f"📄 Xuất mã còn lượt #{l['batch']}", callback_data=f"adm:gbx:{l['batch']}"), B(f"🗑 Xóa lô #{l['batch']}", callback_data=f"adm:gbd:{l['batch']}")])
+        btns.append([
+            B(f"📋 Xem #{l['batch']}", callback_data=f"adm:gbx:{l['batch']}"),
+            B(f"📢 Box #{l['batch']}", callback_data=f"adm:gbp:{l['batch']}"),
+            B(f"🗑 Xóa #{l['batch']}", callback_data=f"adm:gbd:{l['batch']}"),
+        ])
     dels = [B(f"🗑 {g['code']}", callback_data=f"adm:gd:{g['code']}") for g in rows if len(g["code"]) <= 40]
     btns += [dels[i : i + 2] for i in range(0, len(dels), 2)]
     btns.append([B("🎁 Tạo Gifcode", callback_data="aw:gift")])
@@ -6480,7 +6538,7 @@ def wiz_render(ctx, chat, mid, uid=None):
         return head + (
             "🎟 <b>Tạo bao nhiêu gifcode?</b>\n"
             "<i>1 = một mã (được đặt mã riêng / đăng box). Từ 2 trở lên = tạo HÀNG LOẠT mã ngẫu nhiên, "
-            "bot gửi danh sách + file .txt để bạn copy phát cho khách.</i> 👇"
+            "bot gửi danh sách mã và cho bạn chọn đăng cả lô lên box.</i> 👇"
         ), K(rows + [nav])
     if step == "count_c":
         return ask(f"Nhập <b>số gifcode</b> muốn tạo (1 – {GIFT_BULK_MAX}). Ví dụ: <code>50</code>")
@@ -6524,7 +6582,7 @@ def wiz_render(ctx, chat, mid, uid=None):
                 f"📦 Tạo <b>{cnt}</b> gifcode ngẫu nhiên (1 lô)\n"
                 f"Phần thưởng mỗi mã: {gift_reward_text(gft)}\n"
                 f"🔢 Mỗi mã nhập tối đa: <b>{w.get('uses', 1)}</b> lượt (mỗi khách 1 lần / mã)\n\n"
-                f"<i>Bot gửi danh sách mã + file .txt. Gifcode hàng loạt không đăng lên box.</i>"
+                f"<i>Tạo xong bot gửi danh sách mã, kèm nút 📢 Đăng cả lô lên box nếu bạn muốn.</i>"
             )
             rows = [[B(f"✅ Tạo {cnt} gifcode", callback_data="aw:ok")]]
         else:
@@ -6710,7 +6768,7 @@ async def wiz_finish(q, ctx, w, uid):
         if w["k"] == "key" and pkg_hours(w.get("pkg")) and not 1 <= pkg_hours(w["pkg"]) <= GIFT_HOURS_MAX:
             return "Số giờ không hợp lệ, hãy tạo lại."
         cnt = int(w.get("count") or 1)
-        if cnt > 1:  # tạo HÀNG LOẠT: mã ngẫu nhiên, gửi danh sách + file .txt
+        if cnt > 1:  # tạo HÀNG LOẠT: mã ngẫu nhiên, gửi danh sách mã + nút đăng cả lô lên box
             batch, codes = create_gift_batch(uid, w["k"], w.get("value", 0), w.get("game"), w.get("pkg"), w["uses"], cnt)
             ctx.user_data.pop("wiz", None)
             gft = {"kind": w["k"], "amount": w.get("value", 0), "game": w.get("game"), "pkg_code": w.get("pkg")}
@@ -6719,10 +6777,10 @@ async def wiz_finish(q, ctx, w, uid):
                 f"🎁 <b>ĐÃ TẠO {len(codes)} GIFCODE</b> · lô <code>#{batch}</code>\n{LINE}\n"
                 f"Phần thưởng mỗi mã: {gift_reward_text(gft)}\n"
                 f"🔢 Mỗi mã nhập tối đa: <b>{w['uses']}</b> lượt\n\n"
-                f"<i>Danh sách mã gửi ngay bên dưới. Xem / xuất / xóa lô ở 🎟 DS Gifcode.</i>",
-                K([[B("🎁 Tạo thêm", callback_data="aw:gift"), B("🎟 DS Gifcode", callback_data="adm:gifts")], [B("🛠 Bảng admin", callback_data="adm")]]),
+                f"<i>Danh sách mã gửi ngay bên dưới — bấm 📢 Đăng cả lô lên box ở cuối danh sách nếu muốn đăng.</i>",
+                None,  # nút nằm ở tin cuối của danh sách (sát dưới cùng, đỡ phải cuộn lên)
             )
-            await send_gift_batch(ctx.bot, q.message.chat_id, batch, codes, gft, w["uses"])
+            await send_gift_batch(ctx.bot, q.message.chat_id, batch, codes, gft, w["uses"], gift_batch_kb(batch))
             return
         g = create_gift(uid, w["k"], w.get("value", 0), w.get("game"), w.get("pkg"), w["uses"], w["code"])
         if not g:
@@ -7562,7 +7620,7 @@ async def admin_route(q, ctx, data, uid):
             db.execute("DELETE FROM giftcode_uses WHERE code=?", (code,))
         await show(q, ctx, *gift_list_screen())
         return
-    if data.startswith(("adm:gbx:", "adm:gbd:")):  # lô gifcode hàng loạt: xuất mã còn lượt / xóa cả lô
+    if data.startswith(("adm:gbx:", "adm:gbd:", "adm:gbp:", "adm:gbq:")):  # lô gifcode hàng loạt: xem mã còn lượt / đăng lên box / xóa cả lô
         if not has_perm(uid, "gift"):
             return "⛔ Bạn chưa được cấp quyền tạo / xóa gifcode."
         batch = data[8:]
@@ -7576,18 +7634,22 @@ async def admin_route(q, ctx, data, uid):
                 c.execute("DELETE FROM giftcodes WHERE batch=?", (batch,))
             await show(q, ctx, *gift_list_screen())
             return f"~🗑 Đã xóa lô #{batch} ({len(codes)} mã)"
-        codes = [r["code"] for r in db.execute("SELECT code FROM giftcodes WHERE batch=? AND used_count<max_uses ORDER BY created, rowid", (batch,))]
-        if not codes:
+        rows = db.execute("SELECT * FROM giftcodes WHERE batch=? AND used_count<max_uses ORDER BY created, rowid", (batch,)).fetchall()
+        if not rows:
             return "Lô này không còn mã nào còn lượt."
-        try:
-            await ctx.bot.send_document(
-                chat, document=io.BytesIO(("\n".join(codes) + "\n").encode("utf-8")), filename=f"gifcode_{batch}_conluot.txt",
-                caption=f"📄 {len(codes)} mã còn lượt · lô #{batch}",
-            )
-        except TelegramError as e:
-            log.warning("Xuất lô gifcode %s lỗi: %s", batch, e)
-            return "⚠️ Gửi file lỗi, thử lại."
-        return f"~📄 Đã gửi {len(codes)} mã còn lượt"
+        codes, gft, uses = [r["code"] for r in rows], rows[0], rows[0]["max_uses"]
+        if data.startswith(("adm:gbp:", "adm:gbq:")):  # đăng CẢ LÔ (chỉ các mã còn lượt) lên box
+            ok, total = await post_box_many(ctx.bot, gift_batch_msgs(batch, codes, gft, uses, public=True, bot_user=await bot_username(ctx.bot)))
+            if ok and ok == total:
+                if data.startswith("adm:gbq:"):  # bấm từ tin vừa tạo lô: bỏ nút đăng để khỏi bấm nhầm đăng lần 2
+                    try:
+                        await q.edit_message_reply_markup(gift_batch_kb(batch, posted=True))
+                    except TelegramError:
+                        pass
+                return f"~📢 Đã đăng cả lô ({len(codes)} mã) lên box"
+            return gift_box_note(ok, total)
+        await send_gift_batch(ctx.bot, chat, batch, codes, gft, uses)
+        return f"~📋 Đã gửi {len(codes)} mã còn lượt"
 
 
 # ============================== LỆNH ==============================
@@ -7623,8 +7685,8 @@ def admin_help(uid):
             "<code>/gifcode money 50000 [lượt] [MÃ]</code>\n   tặng tiền vào số dư\n"
             "<code>/gifcode key lc79 30d [lượt] [MÃ]</code>\n   tặng 1 key (game · gói: 1d 3d 7d 30d 60d 90d) — key do sunviw sinh\n"
             "<code>/gifcode key lc79 6h [lượt] [MÃ]</code>\n   tặng 1 key theo GIỜ (1h – 720h)\n"
-            "<code>/gifcode key lc79 6h 1 x50</code>\n   tạo HÀNG LOẠT 50 mã ngẫu nhiên (xN, tối đa 500) + file .txt\n"
-            "<i>Thêm <code>box</code> ở CUỐI lệnh để đăng gifcode lên box, vd: <code>/gifcode money 50000 10 box</code></i>"
+            "<code>/gifcode key lc79 6h 1 x50</code>\n   tạo HÀNG LOẠT 50 mã ngẫu nhiên (xN, tối đa 500) — thêm box cuối lệnh để đăng cả lô lên box\n"
+            "<i>Thêm <code>box</code> ở CUỐI lệnh để đăng gifcode (hoặc cả lô) lên box, vd: <code>/gifcode money 50000 10 box</code></i>"
         )
     out.append("<code>/game</code> | <code>/stock</code>  xem trạng thái từng game (online / OFF bàn nào) &amp; giá gói")
     if "promo" in perms:
@@ -7743,10 +7805,13 @@ async def cmd_gifcode(update, ctx):
     except (KeyError, IndexError, ValueError):
         await update.message.reply_text(GIFT_USAGE)
         return
-    if cnt > 1:  # hàng loạt: mã ngẫu nhiên, gửi danh sách + file .txt (không đăng box)
+    if cnt > 1:  # hàng loạt: mã ngẫu nhiên, gửi danh sách mã; có "box" cuối lệnh = đăng luôn cả lô, không thì kèm nút đăng
         batch, codes = create_gift_batch(uid, kind, value, game, pkg, uses, cnt)
         gft = {"kind": kind, "amount": value, "game": game, "pkg_code": pkg}
-        await send_gift_batch(ctx.bot, update.effective_chat.id, batch, codes, gft, uses)
+        await send_gift_batch(ctx.bot, update.effective_chat.id, batch, codes, gft, uses, gift_batch_kb(batch, posted=to_box))
+        if to_box:
+            ok, total = await post_box_many(ctx.bot, gift_batch_msgs(batch, codes, gft, uses, public=True, bot_user=await bot_username(ctx.bot)))
+            await update.message.reply_text(gift_box_note(ok, total))
         return
     g = create_gift(uid, kind, value, game, pkg, uses, code)
     if not g:
