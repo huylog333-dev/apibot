@@ -17,6 +17,7 @@ import os
 import random
 import re
 import secrets
+import shutil
 import sqlite3
 import string
 import time
@@ -119,6 +120,21 @@ TOOL_NAME_MAX = 40  # độ dài tối đa tên 1 tool trong Share Tool
 TOOLS_PER_PAGE = 8  # số tool mỗi trang (khách xem)
 TOOLS_ADM_PER_PAGE = 6  # số tool mỗi trang (admin quản lý)
 TOOL_DL_PER_PAGE = 8  # số khách mỗi trang trong danh sách "ai đã tải"
+# Share Tool kiểu HTML: bot đọc file .html, chạy chính JavaScript trong file đó (Node + jsdom, xem tool_runner.js).
+# CHỈ CẦN 1 FILE bot.py: mã chạy tool (tool_runner.js) nằm ngay trong file này, bot tự ghi ra thư mục .tool_runner/
+# và tự chạy "npm install jsdom" ở lần khởi động đầu. Server chỉ cần có Node.js + npm (khuyên Node >= 22.13) và có mạng lúc cài.
+# Tuỳ chọn env: TOOL_NODE / TOOL_NPM (đường dẫn node / npm), TOOL_RUNNER (dùng file runner riêng, bot không ghi đè),
+# TOOL_ALLOW_NET=1 (cho tool gọi API công khai; mặc định chặn mạng), TOOL_CDN_ALLOW (host CDN được nạp <script src>).
+TOOL_HTML_MAX = 3 * 1024 * 1024  # dung lượng file HTML tối đa
+TOOL_FIELD_MAX = 3500  # số ký tự tối đa khách nhập vào 1 ô
+TOOL_OPT_MAX = 40  # số lựa chọn tối đa hiện thành nút cho 1 ô chọn
+TOOL_COOLDOWN = 3  # giây tối thiểu giữa 2 lần chạy tool của cùng 1 khách
+TOOL_TIMEOUT = 30  # quá số giây này tool bị dừng
+TOOL_PARALLEL = 2  # số tool chạy cùng lúc tối đa (tránh quá tải server)
+TOOL_NODE = os.getenv("TOOL_NODE", "").strip() or "node"
+TOOL_DIR = os.path.join(BASE, ".tool_runner")  # bot tự tạo: tool_runner.js + package.json + node_modules (jsdom)
+TOOL_RUNNER_CUSTOM = os.getenv("TOOL_RUNNER", "").strip()
+TOOL_RUNNER = TOOL_RUNNER_CUSTOM or os.path.join(TOOL_DIR, "tool_runner.js")
 SG_REPLY_MAX = 1000  # độ dài tối đa 1 tin admin trả lời góp ý (gửi riêng cho đúng khách đã góp ý)
 _exp_h = os.getenv("EXPIRY_REMIND_HOURS", "24").strip()
 EXPIRY_REMIND = (int(_exp_h) if re.fullmatch(r"\d+", _exp_h) else 24) * 3600  # nhắc khách khi key còn dưới N giờ (0 = tắt nhắc)
@@ -315,6 +331,7 @@ _ensure_cols(
         "offt": "TEXT",  # tên các bàn đang OFF server (chỉ admin xem)
     },
 )
+_ensure_cols("share_tools", {"kind": "TEXT NOT NULL DEFAULT 'file'", "html": "TEXT", "schema": "TEXT"})  # kind 'html' = tool chạy trong bot (html = mã nguồn, schema = ô nhập / nút bot đọc được)
 _ensure_cols("share_tools", {"boxed": "INTEGER NOT NULL DEFAULT 0"})  # thời điểm đã thông báo tool lên box (0 = chưa) — chống đăng trùng
 _ensure_cols("feedback", {"game": "TEXT"})  # game khách chọn khi gửi feedback
 _ensure_cols("feedback", {"photos": "TEXT", "album": "TEXT"})  # photos = JSON list file_id (nhiều ảnh); album = JSON list message_id album ở chat khách (để xóa)
@@ -1145,8 +1162,10 @@ def build_prompts():
             ),
             "tool_file": (
                 f"📤 <b>THÊM SHARE TOOL</b>\n{LINE}\n"
-                f"📎 Gửi <b>file tool</b> vào đây (định dạng nào cũng được: .zip .rar .py .exe .apk ...).\n"
-                f"Gửi dạng <b>File / Document</b> (với ảnh: chọn <b>gửi dạng File</b>).\n\n"
+                f"📎 Gửi file <b>.html</b> của tool vào đây (gửi dạng <b>File / Document</b>).\n"
+                f"Bot sẽ <b>tự đọc logic</b> trong file (ô nhập, nút bấm, thuật toán tính / dự đoán) rồi cho khách "
+                f"<b>dùng trực tiếp trong bot</b> — khách không cần tải file về.\n"
+                f"<i>File khác (.zip .rar .py .exe .apk ...) vẫn được: khách sẽ nhận file để tải về như cũ.</i>\n\n"
                 f"<i>Bước tiếp theo bạn sẽ đặt <b>tên</b> cho tool.</i>"
             ),
             "tool_name": (
@@ -1155,6 +1174,11 @@ def build_prompts():
                 f"✍️ Gõ <b>tên tool</b> rồi gửi vào đây (tối đa {TOOL_NAME_MAX} ký tự). "
                 f"Tên này hiện cho khách khi họ bấm vào Share Tool.\n"
                 f"<i>Muốn đổi file thì cứ gửi file khác.</i>"
+            ),
+            "tool_upd": (
+                f"🔄 <b>CẬP NHẬT FILE TOOL</b>\n{LINE}\n"
+                f"📎 Gửi file <b>.html</b> mới vào đây (gửi dạng <b>File / Document</b>).\n"
+                f"Giữ nguyên tên tool và thống kê lượt dùng; bot đọc lại logic từ file mới."
             ),
             "tool_ren": (
                 f"✏️ <b>ĐỔI TÊN TOOL</b>\n{LINE}\n"
@@ -1205,7 +1229,7 @@ def build_prompts():
 
 BC_MAX = 3500  # độ dài tối đa 1 thông báo (khớp giới hạn của sunviw)
 build_prompts()
-PROMPT_BACK = {"amount": "dep", "gift": "dep", "fb_photo": "fb", "fb_text": "home", "sg_text": "home", "sg_reply": "adm:mail", "bc": "adm", "bc_text": "adm", "cm_find": "adm:cm", "cm_add": "adm:cm", "cm_sub": "adm:cm", "tool_file": "adm:sh:0", "tool_name": "adm:sh:0", "tool_ren": "adm:sh:0"}
+PROMPT_BACK = {"amount": "dep", "gift": "dep", "fb_photo": "fb", "fb_text": "home", "sg_text": "home", "sg_reply": "adm:mail", "bc": "adm", "bc_text": "adm", "cm_find": "adm:cm", "cm_add": "adm:cm", "cm_sub": "adm:cm", "tool_file": "adm:sh:0", "tool_name": "adm:sh:0", "tool_ren": "adm:sh:0", "tool_upd": "adm:sh:0", "tool_in": "tls"}
 
 # ============================== GỬI / SỬA TIN NHẮN ==============================
 
@@ -2110,8 +2134,12 @@ def prompt_of(st):
                 LINE + f"\n👤 Gửi riêng cho: <b>{esc(sr['name'] or 'Khách')}</b>\n💭 Góp ý: <i>{mail_snip(sr['text'], 300)}</i>\n\n",
                 1,
             )
-    if st["type"] == "tool_name" and st.get("fname"):  # đã nhận file: nhắc lại tên file + dung lượng
-        t = t.replace(LINE + "\n", LINE + f"\n📎 File: <b>{esc(_short(st['fname'], 60))}</b> · {fmt_size(st.get('fsize'))}\n", 1)
+    if st["type"] == "tool_name" and st.get("fname"):  # đã nhận file: nhắc lại tên file + dung lượng (+ phần bot đọc được nếu là HTML)
+        t = t.replace(LINE + "\n", LINE + f"\n📎 File: <b>{esc(_short(st['fname'], 60))}</b> · {fmt_size(st.get('fsize'))}\n" + (st.get("summary") or "") + "\n", 1)
+    if st["type"] == "tool_upd" and st.get("tid"):
+        tr = db.execute("SELECT name FROM share_tools WHERE id=?", (st["tid"],)).fetchone()
+        if tr:
+            t = t.replace(LINE + "\n", LINE + f"\n🧰 Tool: <b>{esc(tr['name'])}</b>\n", 1)
     if st["type"] == "tool_ren" and st.get("tid"):
         tr = db.execute("SELECT name FROM share_tools WHERE id=?", (st["tid"],)).fetchone()
         if tr:
@@ -2553,6 +2581,8 @@ async def route(q, ctx, data):
         if len(p) < 2 or not p[1].isdigit():
             return
         return await tool_send(q, ctx, int(p[1]), int(p[2]) if len(p) > 2 and p[2].isdigit() else 0)
+    if data.startswith("tlv:") or data in ("tlp", "tlg", "tlc") or data.startswith(("tlk:", "tla:")):
+        return await tool_cb(q, ctx, data, user)
 
     # ---------- Gifcode / Feedback / Lịch sử ----------
     if data == "gift" or data.startswith("gift:"):  # gift:dep | gift:p:<id> = màn hình sẽ quay lại sau khi nhập mã
@@ -2621,17 +2651,21 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if w and w.get("uid") == uid and has_perm(uid, w["kind"]):
             await wiz_text(ctx, st, text)
         return
+    if st["type"] == "tool_in":  # khách đang nhập dữ liệu cho tool HTML (Share Tool)
+        return await tool_text_in(ctx, uid, st, text)
     back = st.get("back") or PROMPT_BACK[st["type"]]
     kb_back = bc_text_kb() if st["type"] == "bc_text" else K([[B("⬅️ Quay lại", callback_data=back)]])
 
     async def err(msg):
         await edit_or_send(ctx.bot, chat, mid, f"{prompt_of(st)}\n\n{msg}", kb_back)
 
-    if st["type"] in ("tool_file", "tool_name", "tool_ren"):  # Share Tool: admin chính đặt tên (thêm mới / đổi tên)
+    if st["type"] in ("tool_file", "tool_name", "tool_ren", "tool_upd"):  # Share Tool: admin chính đặt tên (thêm mới / đổi tên)
         if not is_main(uid):
             return
         if st["type"] == "tool_file":
             return await err("⚠️ Cần gửi <b>FILE</b> trước, sau đó mới đặt tên.")
+        if st["type"] == "tool_upd":
+            return await err("⚠️ Cần gửi file <b>.html</b> mới (dạng File / Document).")
         name = " ".join(text.split())
         if not name:
             return await err("⚠️ Hãy gõ tên tool bằng chữ.")
@@ -2644,13 +2678,15 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         now = int(time.time())
         if st["type"] == "tool_name":
             cur = db.execute(
-                "INSERT INTO share_tools(name,file_id,file_unique_id,file_name,file_size,mime,added_by,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
-                (name, st["fid"], st.get("fuid"), st.get("fname"), st.get("fsize") or 0, st.get("mime"), uid, now, now),
+                "INSERT INTO share_tools(name,file_id,file_unique_id,file_name,file_size,mime,added_by,created,updated,kind,html,schema) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (name, st["fid"], st.get("fuid"), st.get("fname"), st.get("fsize") or 0, st.get("mime"), uid, now, now,
+                 st.get("kind") or "file", st.get("html"), st.get("schema")),
             )
             tool = db.execute("SELECT * FROM share_tools WHERE id=?", (cur.lastrowid,)).fetchone()
             await edit_or_send(  # tool đã lưu, khách thấy ngay; hỏi tiếp có thông báo lên box không
                 ctx.bot, chat, mid,
-                *tool_box_screen(tool, 0, f"✅ Đã thêm tool <b>{esc(name)}</b> — khách thấy ngay ở trang chủ."),
+                *tool_box_screen(tool, 0, f"✅ Đã thêm tool <b>{esc(name)}</b> — khách thấy ngay ở trang chủ" + (" và dùng được luôn trong bot." if st.get("kind") == "html" else ".")),
             )
             return
         else:
@@ -2849,7 +2885,7 @@ def tools_screen(page=0):
     text = (
         f"🧰 <b>SHARE TOOL</b>\n{LINE}\n"
         f"📦 Đang chia sẻ: <b>{total}</b> tool\n{LINE}\n"
-        f"Bấm vào tên tool để nhận file và tải xuống 👇"
+        f"Bấm vào tên tool để dùng 👇"
     )
     kb = [[B(f"🧰 {_short(r['name'], TOOL_NAME_MAX)}", callback_data=f"tl:{r['id']}:{page}")] for r in rows]
     if pages > 1:
@@ -2864,6 +2900,8 @@ async def tool_send(q, ctx, tid, page=0):
     if not t:
         await show(q, ctx, *tools_screen(page))
         return "Tool này không còn nữa."
+    if (t["kind"] or "file") == "html":  # tool chạy trực tiếp trong bot
+        return await tool_begin(q, ctx, t, page)
     cap = (
         f"🧰 <b>{esc(t['name'])}</b>\n{LINE}\n"
         f"📎 {esc(_short(t['file_name'], 60))} · {fmt_size(t['file_size'])}\n"
@@ -2891,9 +2929,11 @@ def tool_box_text(t, bot_user=None):
     return (
         f"🧰 <b>TOOL MỚI</b>\n{LINE}\n"
         f"📦 Tên tool: <b>{esc(t['name'])}</b>\n"
-        f"📎 {esc(_short(t['file_name'], 40))} · {fmt_size(t['file_size'])}\n"
-        f"🕐 {fmt_time(time.time())}\n{LINE}\n"
-        f"👉 Vào {where} → 🧰 <b>Share Tool</b> → chọn <b>{esc(t['name'])}</b> để tải về"
+        + ("" if (t["kind"] or "file") == "html" else f"📎 {esc(_short(t['file_name'], 40))} · {fmt_size(t['file_size'])}\n")
+        + f"🕐 {fmt_time(time.time())}\n{LINE}\n"
+        + (f"👉 Vào {where} → 🧰 <b>Share Tool</b> → chọn <b>{esc(t['name'])}</b> để dùng ngay"
+           if (t["kind"] or "file") == "html"
+           else f"👉 Vào {where} → 🧰 <b>Share Tool</b> → chọn <b>{esc(t['name'])}</b> để tải về")
     )
 
 
@@ -2907,10 +2947,10 @@ def tool_box_screen(t, page=0, note=""):
     text = (
         (f"{note}\n\n" if note else "")
         + f"📢 <b>THÔNG BÁO LÊN BOX?</b>\n{LINE}\n"
-        + f"🧰 <b>{esc(t['name'])}</b> · {fmt_size(t['file_size'])}\n{LINE}\n"
+        + f"🧰 <b>{esc(t['name'])}</b> · {'⚡ chạy trong bot' if (t['kind'] or 'file') == 'html' else fmt_size(t['file_size'])}\n{LINE}\n"
         + "Có <b>thông báo tool này lên box</b> không?\n"
-        + "<i>Thông báo: box nhận tin TOOL MỚI kèm tên tool và hướng dẫn vào bot để tải. File không đăng ở box, "
-        + "khách vẫn lấy qua bot nên vẫn xem được ai đã tải.\n"
+        + "<i>Thông báo: box nhận tin TOOL MỚI kèm tên tool và hướng dẫn vào bot để dùng. File không đăng ở box, "
+        + "khách dùng qua bot nên vẫn xem được ai đã dùng.\n"
         + "Không thông báo: bot chỉ lưu tool, khách thấy ở mục Share Tool.</i>"
         + warn
     )
@@ -2936,24 +2976,35 @@ def tools_admin_screen(page=0, note=""):
     ).fetchall()
     out, btns = [], []
     for t in rows:
+        is_html = (t["kind"] or "file") == "html"
+        if is_html:
+            sc = tool_schema(t)
+            acts = [a["text"] for a in sc.get("actions", []) if not a.get("secondary")]
+            kind_line = (
+                f"      ⚡ Chạy trong bot · <b>{len(sc.get('fields', []))}</b> ô nhập · nút: "
+                f"{esc(_short(', '.join(acts), 50)) if acts else 'tự tính khi nhập'} · {fmt_time(t['created'])}\n"
+            )
+        else:
+            kind_line = f"      📎 {esc(_short(t['file_name'], 40))} · {fmt_size(t['file_size'])} · {fmt_time(t['created'])}\n"
         out.append(
             f"🧰 <code>#{t['id']}</code> <b>{esc(t['name'])}</b>\n"
-            f"      📎 {esc(_short(t['file_name'], 40))} · {fmt_size(t['file_size'])} · {fmt_time(t['created'])}\n"
-            f"      📥 <b>{t['n_user']}</b> khách đã tải · {t['n_dl']} lượt" + (" · 📢 đã báo box" if t["boxed"] else "")
+            + kind_line
+            + f"      📥 <b>{t['n_user']}</b> khách đã {'dùng' if is_html else 'tải'} · {t['n_dl']} lượt" + (" · 📢 đã báo box" if t["boxed"] else "")
         )
-        btns.append(
-            [
-                B(f"👥 #{t['id']} ({t['n_user']})", callback_data=f"adm:sh:dl:{t['id']}:{page}:0"),
-                B(f"✏️ #{t['id']}", callback_data=f"adm:sh:ren:{t['id']}:{page}"),
-                B(f"🗑 #{t['id']}", callback_data=f"adm:sh:del:{t['id']}:{page}"),
-            ]
-        )
-    body = "\n".join(out) if out else "<i>Chưa có tool nào. Bấm ➕ Thêm Tool để gửi file đầu tiên.</i>"
+        row = [
+            B(f"👥 #{t['id']} ({t['n_user']})", callback_data=f"adm:sh:dl:{t['id']}:{page}:0"),
+            B(f"✏️ #{t['id']}", callback_data=f"adm:sh:ren:{t['id']}:{page}"),
+        ]
+        if is_html:
+            row.append(B(f"🔄 #{t['id']}", callback_data=f"adm:sh:upd:{t['id']}:{page}"))
+        row.append(B(f"🗑 #{t['id']}", callback_data=f"adm:sh:del:{t['id']}:{page}"))
+        btns.append(row)
+    body = "\n".join(out) if out else "<i>Chưa có tool nào. Bấm ➕ Thêm Tool để gửi file .html đầu tiên.</i>"
     text = (
         (f"{note}\n\n" if note else "")
         + f"📤 <b>SHARE TOOL</b> · {total} tool\n{LINE}\n{body}\n{LINE}\n"
-        + "<i>Khách bấm 🧰 Share Tool ở trang chủ → chọn tên tool → nhận file để tải xuống.</i>\n"
-        + "<i>👥 xem ai đã tải · ✏️ đổi tên · 🗑 xóa</i>"
+        + "<i>Khách bấm 🧰 Share Tool ở trang chủ → chọn tên tool → nhập dữ liệu → bot chạy tool và trả kết quả.</i>\n"
+        + "<i>👥 xem ai đã dùng · ✏️ đổi tên · 🔄 thay file HTML mới · 🗑 xóa</i>"
     )
     btns.append([B("➕ Thêm Tool", callback_data="adm:sh:add")])
     if pages > 1:
@@ -3041,11 +3092,16 @@ async def tool_admin_route(q, ctx, data, uid):
     if sub == "ren":
         await start_prompt(q, ctx, "tool_ren", f"adm:sh:{page}", tid=tid, page=page)
         return
+    if sub == "upd":
+        if (t["kind"] or "file") != "html":
+            return "Chỉ tool HTML mới cập nhật file được. Tool dạng file thì xóa rồi thêm lại."
+        await start_prompt(q, ctx, "tool_upd", f"adm:sh:{page}", tid=tid, page=page)
+        return
     if sub == "del":
         text = (
             f"🗑 <b>XÓA TOOL?</b>\n{LINE}\n"
             f"🧰 <b>{esc(t['name'])}</b>\n📎 {esc(_short(t['file_name'], 40))} · {fmt_size(t['file_size'])}\n{LINE}\n"
-            f"⚠️ <i>Khách sẽ không thấy tool này nữa và danh sách người đã tải cũng bị xóa. Muốn đăng lại phải gửi file lại.</i>"
+            f"⚠️ <i>Khách sẽ không thấy tool này nữa và danh sách người đã dùng / tải cũng bị xóa. Muốn đăng lại phải gửi file lại.</i>"
         )
         await show(
             q, ctx, text,
@@ -3059,26 +3115,1314 @@ async def tool_admin_route(q, ctx, data, uid):
         return "~🗑 Đã xóa tool."
 
 
+TOOL_PACKAGE_JSON = '{"name":"bot-tool-runner","version":"1.0.0","private":true,"dependencies":{"jsdom":"^24.1.3"}}\n'
+_tool_ready = False
+_tool_setup_lock = None
+
+
+async def tool_setup():
+    """Chuẩn bị môi trường chạy tool HTML: ghi tool_runner.js ra đĩa + tự cài jsdom bằng npm (lần đầu).
+    Trả None nếu sẵn sàng, hoặc chuỗi mô tả lỗi."""
+    global _tool_ready, _tool_setup_lock
+    if _tool_ready:
+        return None
+    if _tool_setup_lock is None:
+        _tool_setup_lock = asyncio.Lock()
+    async with _tool_setup_lock:
+        if _tool_ready:
+            return None
+        if TOOL_RUNNER_CUSTOM:  # admin tự quản lý runner riêng
+            _tool_ready = os.path.exists(TOOL_RUNNER)
+            return None if _tool_ready else f"Không thấy file runner: {TOOL_RUNNER}"
+        if not shutil.which(TOOL_NODE):
+            return f"Server chưa cài Node.js (không tìm thấy lệnh “{TOOL_NODE}”). Cài Node.js (khuyên bản 22 trở lên) rồi khởi động lại bot."
+        os.makedirs(TOOL_DIR, exist_ok=True)
+        for name, content in (("tool_runner.js", TOOL_RUNNER_JS), ("package.json", TOOL_PACKAGE_JSON)):
+            fp = os.path.join(TOOL_DIR, name)
+            try:
+                old = open(fp, encoding="utf-8").read() if os.path.exists(fp) else None
+                if old != content:
+                    with open(fp, "w", encoding="utf-8") as f:
+                        f.write(content)
+            except OSError as e:
+                return f"Không ghi được {fp}: {e}"
+        if not os.path.exists(os.path.join(TOOL_DIR, "node_modules", "jsdom", "package.json")):
+            npm = shutil.which(os.getenv("TOOL_NPM", "").strip() or "npm")
+            if not npm:
+                return "Server chưa có npm (đi kèm Node.js) nên bot không tự cài được thư viện jsdom."
+            log.info("🧰 Share Tool: đang cài jsdom (chỉ lần đầu, cần mạng)...")
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    npm, "install", "--omit=dev", "--no-audit", "--no-fund", "--loglevel=error",
+                    cwd=TOOL_DIR, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                _o, e = await asyncio.wait_for(proc.communicate(), 300)
+            except (OSError, asyncio.TimeoutError) as ex:
+                return f"Không cài được jsdom tự động: {ex or 'quá thời gian'}"
+            if proc.returncode != 0 or not os.path.exists(os.path.join(TOOL_DIR, "node_modules", "jsdom", "package.json")):
+                return "Không cài được jsdom tự động: " + _short(e.decode("utf-8", "replace"), 300)
+            log.info("🧰 Share Tool: đã cài xong jsdom.")
+        _tool_ready = True
+        return None
+
+
+async def tool_warmup():
+    err = await tool_setup()
+    if err:
+        log.error("🧰 Share Tool HTML chưa dùng được: %s", err)
+
+
+TOOL_RUNNER_JS = r'''#!/usr/bin/env node
+/*
+ * tool_runner.js — chạy file HTML (Share Tool) trong sandbox jsdom cho bot.
+ *
+ * KHÔNG viết lại logic: chính JavaScript trong file HTML được chạy y như trình duyệt
+ * (kể cả thuật toán dự đoán, hàm tính toán, onclick="...", addEventListener...).
+ * Bot chỉ làm 3 việc: (1) đọc cấu trúc trang để biết tool cần nhập gì,
+ * (2) điền dữ liệu khách rồi bấm nút, (3) lấy phần giao diện vừa thay đổi làm kết quả.
+ *
+ * Giao tiếp: đọc 1 JSON từ stdin, in 1 JSON ra stdout.
+ *   {"mode":"inspect","html":"..."}
+ *   {"mode":"run","html":"...","values":{"<key>":"..."},"action":"<key nút>"}
+ *
+ * Giới hạn an toàn: không mở file, mặc định không gọi mạng (fetch / XHR / WebSocket bị chặn;
+ * đặt TOOL_ALLOW_NET=1 nếu tool cần gọi API công khai). Thư viện <script src> chỉ nạp từ CDN phổ biến
+ * (cdnjs, jsdelivr, unpkg, jquery, googleapis) và cache trong thư mục tạm.
+ * Bên Python còn đặt timeout + giới hạn RAM cho tiến trình này.
+ */
+"use strict";
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const crypto = require("crypto");
+const { JSDOM, VirtualConsole, ResourceLoader } = require("jsdom");
+
+// ------------------------------------------------------------------ cấu hình
+const TIME_SCALE = 10; // setTimeout/setInterval >= 300ms được chạy nhanh gấp 10 lần (tool có "đang phân tích..." 3s chỉ mất ~0.3s)
+const LOAD_TIMEOUT = 6000;
+const RUN_TIMEOUT = 10000; // tối đa chờ tool xử lý sau khi bấm
+const QUIET_MS = 220; // giao diện đứng yên ngần này ms mới coi là xong
+const RESULT_MAX = 3500;
+const CARD_MAX = 1500; // khi gom các dòng kết quả thành "thẻ", thẻ cha dài hơn mức này thì dừng
+const ALLOW_NET = process.env.TOOL_ALLOW_NET === "1";
+const CDN_ALLOW = (process.env.TOOL_CDN_ALLOW || "cdnjs.cloudflare.com,cdn.jsdelivr.net,unpkg.com,code.jquery.com,ajax.googleapis.com")
+  .split(",").map((s) => s.trim()).filter(Boolean);
+const CDN_CACHE = process.env.TOOL_CDN_CACHE || path.join(os.tmpdir(), "tool_runner_cdn");
+
+const BLOCK_TAGS = new Set(["div", "p", "section", "article", "header", "footer", "ul", "ol", "li", "table", "tr", "thead", "tbody",
+  "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "form", "fieldset", "main", "aside", "nav", "dl", "dt", "dd", "hr",
+  "details", "summary", "figure", "figcaption", "legend", "caption"]);
+const SKIP_TAGS = new Set(["script", "style", "noscript", "template", "svg", "canvas", "head", "title", "meta", "link", "button", "select", "option", "datalist"]);
+const HIDDEN_CLASS = new Set(["hidden", "d-none", "invisible", "hide", "is-hidden", "sr-only"]);
+
+const RESULT_RE = /(result|ket-?qua|kq|output|predict|du-?doan|prediction|answer|outcome|verdict|analysis|phan-?tich|forecast|res\b)/i;
+const SECONDARY_RE = /\b(reset|clear|xoa|lam moi|nhap lai|copy|sao chep|luu|save|dong|close|theme|dark|light|che do|huong dan|help|menu|tai ve|download|export|print|share|chia se|back|quay lai|undo|hoan tac|lich su|history|cai dat|setting|ngon ngu|language|an|hien|toggle|them dong|add row)\b/;
+const PRIMARY_RE = /(du doan|predict|phan tich|analy|tinh|calc|soi|chay|run|submit|gui|kiem tra|check|ket qua|result|bat dau|start|\bgo\b|\bok\b|xem|tra cuu|du bao|lay|get|generate|tao|thuc hien|execute|compute|find|tim)/;
+
+// ------------------------------------------------------------------ tiện ích
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function norm(s) {
+  return String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D").toLowerCase();
+}
+
+function clean(s) {
+  return String(s || "").replace(/\s+/g, " ").replace(/[:：*]+\s*$/, "").trim();
+}
+
+function humanize(s) {
+  return clean(String(s || "").replace(/[_\-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2"));
+}
+
+function cssEsc(s) {
+  return String(s).replace(/["\\]/g, "\\$&");
+}
+
+// ------------------------------------------------------------------ nạp thư viện CDN (chỉ <script>, chỉ host cho phép)
+function cdnFetch(url) {
+  const key = crypto.createHash("sha1").update(url).digest("hex");
+  const file = path.join(CDN_CACHE, key + ".js");
+  try {
+    if (fs.existsSync(file)) return Promise.resolve(fs.readFileSync(file));
+  } catch (_) { /* bỏ qua cache hỏng */ }
+  return fetch(url, { signal: AbortSignal.timeout(8000) }).then(async (res) => {
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > 5 * 1024 * 1024) throw new Error("file quá lớn");
+    try {
+      fs.mkdirSync(CDN_CACHE, { recursive: true });
+      fs.writeFileSync(file, buf);
+    } catch (_) { /* không ghi được cache thì thôi */ }
+    return buf;
+  });
+}
+
+// ------------------------------------------------------------------ nạp trang
+async function loadPage(html) {
+  const state = {
+    pending: 0, live: new Set(), intervals: 0, lastMut: Date.now(), lastTimer: Date.now(),
+    alerts: [], logs: [], errors: [], skippedScripts: [], loadedScripts: [], clickTargets: new Set(),
+  };
+
+  class Loader extends ResourceLoader {
+    fetch(url, options) {
+      const el = options && options.element;
+      let host = "";
+      try { host = new URL(url).hostname; } catch (_) { /* url hỏng */ }
+      if (!el || el.localName !== "script" || !CDN_ALLOW.includes(host)) {
+        state.skippedScripts.push(url);
+        return null;
+      }
+      return cdnFetch(url).then(
+        (b) => { state.loadedScripts.push(url); return b; },
+        (e) => { state.skippedScripts.push(url + " (" + e.message + ")"); return Buffer.from(""); },
+      );
+    }
+  }
+
+  const vc = new VirtualConsole();
+  vc.on("log", (...a) => state.logs.push(a.map(String).join(" ")));
+  vc.on("info", (...a) => state.logs.push(a.map(String).join(" ")));
+  vc.on("warn", (...a) => state.logs.push(a.map(String).join(" ")));
+  vc.on("error", (...a) => state.logs.push(a.map(String).join(" ")));
+  vc.on("jsdomError", (e) => {
+    const m = String((e && (e.detail && e.detail.message ? e.detail.message : e.message)) || e);
+    if (/Not implemented/i.test(m)) return;
+    state.errors.push(m.split("\n")[0].slice(0, 300));
+  });
+
+  const beforeParse = (window) => {
+    // ---- theo dõi timer: tăng tốc timer dài + biết còn việc chờ hay không
+    const ST = window.setTimeout.bind(window), CT = window.clearTimeout.bind(window);
+    const SI = window.setInterval.bind(window);
+    const scale = (d) => { d = Number(d) || 0; return d >= 300 ? Math.max(30, Math.floor(d / TIME_SCALE)) : d; };
+    window.setTimeout = function (fn, delay, ...args) {
+      if (typeof fn === "string") { const code = fn; fn = () => window.eval(code); }
+      if (typeof fn !== "function") return 0;
+      let id;
+      state.pending++;
+      id = ST(function () {
+        if (state.live.delete(id)) state.pending--;
+        state.lastTimer = Date.now();
+        return fn.apply(this, args);
+      }, scale(delay));
+      state.live.add(id);
+      return id;
+    };
+    window.clearTimeout = function (id) {
+      if (state.live.delete(id)) state.pending--;
+      CT(id);
+    };
+    window.setInterval = function (fn, delay, ...args) {
+      state.intervals++;
+      if (typeof fn === "string") { const code = fn; fn = () => window.eval(code); }
+      return SI(fn, scale(delay), ...args);
+    };
+
+    // ---- nhớ phần tử có gắn sự kiện click (nút "tự chế": div / span / a có addEventListener)
+    const proto = window.EventTarget && window.EventTarget.prototype;
+    if (proto) {
+      const add = proto.addEventListener;
+      proto.addEventListener = function (type, ...rest) {
+        if (type === "click" && this && this.nodeType === 1) state.clickTargets.add(this);
+        return add.call(this, type, ...rest);
+      };
+    }
+
+    // ---- hộp thoại: ghi lại thay vì chặn
+    window.alert = (m) => { state.alerts.push(String(m)); };
+    window.confirm = () => true;
+    window.prompt = (_m, d) => (d === undefined ? "" : String(d));
+    window.print = () => {};
+    window.open = () => null;
+    window.scrollTo = () => {};
+    window.focus = () => {};
+    window.matchMedia = window.matchMedia || ((q) => ({ matches: false, media: q, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} }));
+    class Noop { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
+    window.IntersectionObserver = window.IntersectionObserver || Noop;
+    window.ResizeObserver = window.ResizeObserver || Noop;
+    window.Element.prototype.scrollIntoView = function () {};
+    try { window.HTMLMediaElement.prototype.play = () => Promise.resolve(); window.HTMLMediaElement.prototype.pause = () => {}; } catch (_) { /* */ }
+    try {
+      Object.defineProperty(window.navigator, "clipboard", { value: { writeText: () => Promise.resolve(), readText: () => Promise.resolve("") }, configurable: true });
+      window.navigator.vibrate = () => true;
+      window.navigator.sendBeacon = () => true;
+    } catch (_) { /* */ }
+    try { window.URL.createObjectURL = () => "blob:tool"; window.URL.revokeObjectURL = () => {}; } catch (_) { /* */ }
+    window.speechSynthesis = window.speechSynthesis || { speak() {}, cancel() {}, getVoices: () => [] };
+
+    // ---- canvas: context giả (tool vẽ biểu đồ không bị lỗi, phần chữ kết quả vẫn chạy)
+    const ctxStub = new Proxy(function () {}, {
+      get: (_t, p) => {
+        if (p === "measureText") return () => ({ width: 0 });
+        if (p === Symbol.toPrimitive) return () => 0;
+        if (p === "then") return undefined;
+        if (p === "canvas") return undefined;
+        return ctxStub;
+      },
+      set: () => true,
+      apply: () => ctxStub,
+    });
+    window.HTMLCanvasElement.prototype.getContext = () => ctxStub;
+    window.HTMLCanvasElement.prototype.toDataURL = () => "data:,";
+
+    // ---- mạng: mặc định chặn
+    if (!ALLOW_NET) {
+      const deny = () => Promise.reject(new TypeError("Network disabled in sandbox"));
+      window.fetch = deny;
+      window.XMLHttpRequest = function () {
+        const x = { readyState: 0, status: 0, responseText: "", open() {}, setRequestHeader() {}, abort() {}, addEventListener() {}, removeEventListener() {} };
+        x.send = () => { setTimeout(() => { if (typeof x.onerror === "function") x.onerror(new Error("Network disabled")); }, 0); };
+        return x;
+      };
+      window.WebSocket = function () { throw new Error("WebSocket disabled in sandbox"); };
+      window.EventSource = function () { throw new Error("EventSource disabled in sandbox"); };
+    } else {
+      window.fetch = (u, o) => fetch(new URL(String(u), "https://tool.local/"), o);
+    }
+  };
+
+  const dom = new JSDOM(html, {
+    url: "https://tool.local/",
+    runScripts: "dangerously",
+    resources: new Loader(),
+    pretendToBeVisual: true,
+    virtualConsole: vc,
+    beforeParse,
+  });
+  const win = dom.window;
+  const doc = win.document;
+
+  new win.MutationObserver(() => { state.lastMut = Date.now(); }).observe(doc, {
+    subtree: true, childList: true, attributes: true, characterData: true,
+  });
+
+  await new Promise((resolve) => {
+    if (doc.readyState === "complete") return resolve();
+    win.addEventListener("load", resolve);
+    setTimeout(resolve, LOAD_TIMEOUT);
+  });
+  await settle(state, 3000);
+  return { dom, win, doc, state };
+}
+
+// chờ tool xử lý xong: hết timer đang chờ + giao diện đứng yên
+async function settle(state, maxMs) {
+  const t0 = Date.now();
+  await sleep(60);
+  while (Date.now() - t0 < maxMs) {
+    const now = Date.now();
+    if (state.pending <= 0) {
+      if (now - state.lastMut >= QUIET_MS) return true;
+      // trang có setInterval chạy nền (đồng hồ, hiệu ứng...) thì giao diện không bao giờ "đứng yên":
+      // coi là xong khi không còn setTimeout nào đang chờ trong một lúc
+      if (state.intervals > 0 && now - Math.max(state.lastTimer, t0) >= 500) return true;
+    }
+    await sleep(30);
+  }
+  return false;
+}
+
+// ------------------------------------------------------------------ nhận diện phần tử
+function isHidden(win, el) {
+  for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+    if (n.hasAttribute("hidden")) return true;
+    const st = n.getAttribute("style") || "";
+    if (/display\s*:\s*none/i.test(st) || /visibility\s*:\s*hidden/i.test(st)) return true;
+    if (n.classList) for (const c of n.classList) if (HIDDEN_CLASS.has(c)) return true;
+    try {
+      const cs = win.getComputedStyle(n);
+      if (cs.display === "none" || cs.visibility === "hidden") return true;
+    } catch (_) { /* */ }
+    if (n.localName === "template") return true;
+  }
+  return false;
+}
+
+function textNoControls(el) {
+  const c = el.cloneNode(true);
+  c.querySelectorAll("input,textarea,select,button,script,style").forEach((n) => n.remove());
+  return c.textContent;
+}
+
+function prevText(el) {
+  let s = el.previousSibling, hops = 0;
+  while (s && hops < 4) {
+    if (s.nodeType === 3) {
+      const t = clean(s.textContent);
+      if (t) return t.length <= 120 ? t : "";
+    } else if (s.nodeType === 1) {
+      const bad = s.matches("input,textarea,select,button,script,style,br,hr") || s.querySelector("input,textarea,select,button");
+      if (!bad) {
+        const t = clean(s.textContent);
+        if (t) return t.length <= 120 ? t : "";
+      }
+    }
+    s = s.previousSibling;
+    hops++;
+  }
+  return "";
+}
+
+function labelOf(doc, el) {
+  let t = el.getAttribute("aria-label");
+  if (t && clean(t)) return clean(t);
+  if (el.id) {
+    const l = doc.querySelector('label[for="' + cssEsc(el.id) + '"]');
+    if (l) { t = clean(textNoControls(l)); if (t) return t; }
+  }
+  const wrap = el.closest("label");
+  if (wrap) { t = clean(textNoControls(wrap)); if (t) return t; }
+  const lb = el.getAttribute("aria-labelledby");
+  if (lb) {
+    const n = doc.getElementById(lb.split(/\s+/)[0]);
+    if (n) { t = clean(n.textContent); if (t) return t; }
+  }
+  t = prevText(el);
+  if (t) return t;
+  const p = el.parentElement;
+  if (p && p.localName !== "body" && p.localName !== "form") {
+    t = prevText(p);
+    if (t) return t;
+  }
+  return clean(el.getAttribute("placeholder") || el.getAttribute("title") || "") || humanize(el.name || el.id || "");
+}
+
+function optionLabel(doc, el) {
+  if (el.id) {
+    const l = doc.querySelector('label[for="' + cssEsc(el.id) + '"]');
+    if (l) { const t = clean(textNoControls(l)); if (t) return t; }
+  }
+  const wrap = el.closest("label");
+  if (wrap) { const t = clean(textNoControls(wrap)); if (t) return t; }
+  const nx = el.nextSibling;
+  if (nx) { const t = clean(nx.textContent); if (t && t.length <= 60) return t; }
+  return el.value || "";
+}
+
+function discoverFields(win, doc) {
+  const out = [];
+  const used = new Set();
+  const radioDone = new Set();
+  let n = 0;
+  const uniq = (base) => {
+    let k = base || "f" + n, i = 2;
+    while (used.has(k)) k = (base || "f" + n) + "_" + i++;
+    used.add(k);
+    return k;
+  };
+  const nodes = doc.querySelectorAll('input, textarea, select, [contenteditable=""], [contenteditable="true"]');
+  for (const el of nodes) {
+    n++;
+    const tag = el.localName;
+    const type = (el.getAttribute("type") || "text").toLowerCase();
+    if (tag === "input" && ["hidden", "button", "submit", "reset", "image"].includes(type)) continue;
+    if (tag === "input" && type === "file") { out.push({ unsupported: true, label: labelOf(doc, el), kind: "file", el }); continue; }
+    if (el.disabled || el.readOnly) continue;
+    if (isHidden(win, el)) continue;
+
+    const f = {
+      el, label: "", kind: "text", type, placeholder: clean(el.getAttribute("placeholder") || ""),
+      default: "", required: el.hasAttribute("required"), options: [],
+    };
+    if (tag === "textarea") f.kind = "textarea";
+    else if (tag === "select") f.kind = el.multiple ? "multiselect" : "select";
+    else if (tag === "input" && type === "checkbox") f.kind = "checkbox";
+    else if (tag === "input" && type === "radio") f.kind = "radio";
+    else if (tag === "input" && type === "range") f.kind = "range";
+    else if (tag === "input" && ["number"].includes(type)) f.kind = "number";
+    else if (tag === "input" && ["date", "time", "datetime-local", "month", "week", "color"].includes(type)) f.kind = type;
+    else if (tag !== "input" && tag !== "textarea" && tag !== "select") f.kind = "editable";
+
+    for (const a of ["min", "max", "step", "maxlength", "pattern"]) if (el.hasAttribute(a)) f[a] = el.getAttribute(a);
+
+    if (f.kind === "radio") {
+      const name = el.name || "";
+      const gk = (el.form ? "f" : "") + "|" + name;
+      if (name && radioDone.has(gk)) continue;
+      radioDone.add(gk);
+      const group = name
+        ? Array.from(doc.querySelectorAll('input[type="radio"]')).filter((r) => r.name === name && (r.form || null) === (el.form || null) && !isHidden(win, r))
+        : [el];
+      f.radios = group;
+      f.options = group.map((r) => ({ value: r.value, label: optionLabel(doc, r) }));
+      const chk = group.find((r) => r.checked);
+      f.default = chk ? chk.value : "";
+      const fs = el.closest("fieldset");
+      const legend = fs && fs.querySelector("legend");
+      f.label = (legend && clean(legend.textContent)) || prevText(group[0].closest("label") || group[0]) || humanize(name) || "Lựa chọn";
+      f.key = uniq(name || el.id);
+    } else {
+      f.label = labelOf(doc, el);
+      f.key = uniq(el.id || el.name);
+      if (f.kind === "select" || f.kind === "multiselect") {
+        f.options = Array.from(el.options).filter((o) => !o.disabled).map((o) => ({ value: o.value, label: clean(o.textContent) || o.value }));
+        if (f.options.length > 1) f.options = f.options.filter((o) => o.value !== "");
+        f.default = f.kind === "multiselect"
+          ? Array.from(el.selectedOptions).map((o) => o.value).join(",")
+          : (el.selectedOptions[0] ? el.selectedOptions[0].value : "");
+      } else if (f.kind === "checkbox") {
+        f.default = el.checked ? "1" : "0";
+      } else if (f.kind === "editable") {
+        f.default = clean(el.textContent);
+      } else {
+        f.default = el.value || "";
+      }
+    }
+    if (!f.label) f.label = "Ô nhập " + out.filter((x) => !x.unsupported).length + 1;
+    out.push(f);
+  }
+  return out;
+}
+
+function discoverActions(win, doc, state, fieldEls) {
+  const cands = [];
+  const seen = new Set();
+  const push = (el, text) => {
+    if (seen.has(el)) return;
+    seen.add(el);
+    cands.push({ el, text });
+  };
+  doc.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a[onclick], [onclick]').forEach((el) => {
+    if (el.localName === "input" && el.type === "reset") return;
+    push(el, clean(el.localName === "input" ? el.value : el.textContent) || clean(el.getAttribute("aria-label") || el.title || ""));
+  });
+  state.clickTargets.forEach((el) => {
+    if (!el.isConnected || seen.has(el) || ["body", "html", "form", "input", "textarea", "select", "label"].includes(el.localName)) return;
+    const t = clean(el.textContent);
+    if (!t || t.length > 40 || el.querySelector("input,textarea,select,button")) return;
+    const hint = norm(el.className + " " + el.id);
+    if (/(btn|button|click|action|predict|submit|go\b)/.test(hint) || PRIMARY_RE.test(norm(t))) push(el, t);
+  });
+
+  const acts = [];
+  const seenText = new Set();
+  let n = 0;
+  for (const c of cands) {
+    n++;
+    if (!c.text || isHidden(win, c.el)) continue;
+    if (c.el.disabled) continue;
+    if (fieldEls.some((f) => c.el.contains(f))) continue; // vùng bọc cả ô nhập
+    const k = norm(c.text);
+    if (seenText.has(k)) continue;
+    seenText.add(k);
+    const hint = norm(c.text + " " + (c.el.id || "") + " " + (c.el.className && c.el.className.baseVal === undefined ? c.el.className : ""));
+    const secondary = SECONDARY_RE.test(norm(c.text)) || /\b(reset|clear|copy|close|theme|toggle|download)\b/.test(hint);
+    acts.push({ key: c.el.id || "b" + n, text: c.text.slice(0, 40), primary: PRIMARY_RE.test(norm(c.text)), secondary, el: c.el });
+  }
+  // key không trùng
+  const used = new Set();
+  for (const a of acts) {
+    let k = a.key, i = 2;
+    while (used.has(k)) k = a.key + "_" + i++;
+    used.add(k);
+    a.key = k;
+  }
+  return acts;
+}
+
+// ------------------------------------------------------------------ chụp giao diện (để so sánh trước / sau)
+function snapshot(win, doc, skip) {
+  const byEl = new Map(), byPath = new Map();
+  function render(el, pathStr) {
+    if (SKIP_TAGS.has(el.localName)) return "";
+    if (skip.has(el)) return "";
+    if (el.localName === "input") {
+      const ty = (el.getAttribute("type") || "text").toLowerCase();
+      const txt = ["hidden", "button", "submit", "reset", "image", "checkbox", "radio", "file"].includes(ty) || !(el.readOnly || el.disabled) ? "" : el.value || "";
+      byEl.set(el, txt); byPath.set(pathStr, txt);
+      return txt;
+    }
+    if (el.localName === "textarea") {
+      const txt = el.readOnly || el.disabled ? el.value || "" : "";
+      byEl.set(el, txt); byPath.set(pathStr, txt);
+      return txt;
+    }
+    if (el.localName === "br") return "\n";
+    if (el.hasAttribute("hidden")) return "";
+    const st = el.getAttribute("style") || "";
+    if (/display\s*:\s*none/i.test(st) || /visibility\s*:\s*hidden/i.test(st)) return "";
+    if (el.classList) for (const c of el.classList) if (HIDDEN_CLASS.has(c) && c !== "sr-only") return "";
+
+    const tag = el.localName;
+    const isCell = tag === "td" || tag === "th";
+    const parts = [];
+    let i = 0;
+    for (const ch of el.childNodes) {
+      if (ch.nodeType === 3) {
+        parts.push(ch.textContent);
+      } else if (ch.nodeType === 1) {
+        const sub = render(ch, pathStr + ">" + ch.localName + i);
+        i++;
+        if (!sub) continue;
+        const ct = ch.localName;
+        if (BLOCK_TAGS.has(ct)) parts.push("\n" + sub + "\n");
+        else if (ct === "td" || ct === "th") parts.push(sub + " | ");
+        else parts.push(" " + sub + " ");
+      }
+    }
+    let txt = parts.join("");
+    if (tag === "tr" || isCell) txt = txt.replace(/\s*\|\s*$/, "");
+    if (tag === "li") txt = "• " + txt.replace(/^\s+/, "");
+    txt = txt.replace(/[ \t\u00a0]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{2,}/g, "\n").trim();
+    byEl.set(el, txt);
+    byPath.set(pathStr, txt);
+    return txt;
+  }
+  if (doc.body) render(doc.body, "body");
+  return { byEl, byPath, paths: null };
+}
+
+function pathMap(doc, skip) {
+  // đường dẫn từng phần tử (chỉ dùng để so sánh phần tử mới sinh với phần tử cũ cùng vị trí)
+  const m = new Map();
+  (function walk(el, p) {
+    m.set(el, p);
+    let i = 0;
+    for (const ch of el.children) { walk(ch, p + ">" + ch.localName + i); i++; }
+  })(doc.body, "body");
+  return m;
+}
+
+// ------------------------------------------------------------------ điền dữ liệu + bấm nút
+function fire(win, el, type) {
+  el.dispatchEvent(new win.Event(type, { bubbles: true, cancelable: true }));
+}
+
+function matchOption(options, v) {
+  const s = String(v == null ? "" : v).trim();
+  const ns = norm(s);
+  return options.find((o) => String(o.value) === s)
+    || options.find((o) => norm(o.label) === ns)
+    || options.find((o) => String(o.value).toLowerCase() === s.toLowerCase())
+    || options.find((o) => ns && norm(o.label).includes(ns));
+}
+
+function fillField(win, f, v) {
+  const el = f.el;
+  const s = v == null ? "" : String(v);
+  switch (f.kind) {
+    case "checkbox": {
+      const want = /^(1|true|yes|y|co|có|on|x)$/i.test(s.trim());
+      if (el.checked !== want) el.click();
+      break;
+    }
+    case "radio": {
+      const o = matchOption(f.options, s);
+      if (o) {
+        const r = f.radios.find((x) => x.value === o.value);
+        if (r && !r.checked) r.click();
+      }
+      break;
+    }
+    case "select": {
+      const o = matchOption(f.options, s);
+      if (o) {
+        el.value = o.value;
+        fire(win, el, "input"); fire(win, el, "change");
+      }
+      break;
+    }
+    case "multiselect": {
+      const want = s.split(/[,;\n]/).map((x) => x.trim()).filter(Boolean);
+      Array.from(el.options).forEach((op) => {
+        const o = matchOption([{ value: op.value, label: clean(op.textContent) }], op.value);
+        op.selected = want.some((w) => String(w) === op.value || norm(w) === norm(o ? o.label : ""));
+      });
+      fire(win, el, "input"); fire(win, el, "change");
+      break;
+    }
+    case "editable":
+      el.textContent = s;
+      fire(win, el, "input");
+      break;
+    default:
+      el.value = s;
+      fire(win, el, "input");
+      fire(win, el, "change");
+      try { el.dispatchEvent(new win.KeyboardEvent("keyup", { bubbles: true })); } catch (_) { /* */ }
+  }
+}
+
+// ------------------------------------------------------------------ gom kết quả
+function docOrder(a, b) {
+  if (a === b) return 0;
+  return a.compareDocumentPosition(b) & 4 ? -1 : 1; // 4 = b đứng sau a
+}
+
+function collectResult(win, doc, before, beforePaths, after, afterPaths, volatile, blockers) {
+  const changed = new Set();
+  for (const [el, text] of after.byEl) {
+    if (!text) continue;
+    if (before.byEl.has(el)) {
+      if (before.byEl.get(el) !== text) changed.add(el);
+    } else {
+      const bp = before.byPath.get(afterPaths.get(el));
+      if (bp !== text) changed.add(el);
+    }
+  }
+  // chỉ giữ phần tử "lá" của thay đổi
+  const anc = new Set();
+  for (const el of changed) for (let p = el.parentElement; p; p = p.parentElement) anc.add(p);
+  let leaves = [...changed].filter((el) => !anc.has(el) && !volatile.has(el));
+  if (!leaves.length) return [];
+
+  const blocks = new Set();
+  for (const leaf of leaves) {
+    let cur = leaf;
+    for (;;) {
+      const p = cur.parentElement;
+      if (!p || p === doc.body || p === doc.documentElement) break;
+      if (blockers.some((b) => p.contains(b))) break;
+      const len = (after.byEl.get(p) || "").length;
+      const isRes = RESULT_RE.test((p.id || "") + " " + (typeof p.className === "string" ? p.className : ""));
+      if (len > (isRes ? RESULT_MAX : CARD_MAX)) break;
+      cur = p;
+    }
+    blocks.add(cur);
+  }
+  // bỏ khối nằm trong khối khác
+  let arr = [...blocks];
+  arr = arr.filter((b) => !arr.some((o) => o !== b && o.contains(b)));
+  arr.sort(docOrder);
+  return arr.map((b) => after.byEl.get(b)).filter(Boolean);
+}
+
+function fallbackText(doc, snap, blockers) {
+  // không có gì thay đổi: chỉ lấy các khung "kết quả" (id/class dạng result, du-doan...) nếu đang có chữ
+  const res = [];
+  for (const [el, text] of snap.byEl) {
+    if (!text) continue;
+    if (RESULT_RE.test((el.id || "") + " " + (typeof el.className === "string" ? el.className : "")) && !blockers.some((b) => el.contains(b))) res.push(el);
+  }
+  const top = res.filter((e) => !res.some((o) => o !== e && o.contains(e))).sort(docOrder);
+  return top.map((e) => snap.byEl.get(e));
+}
+
+// ------------------------------------------------------------------ chế độ inspect / run
+function publicField(f) {
+  const o = { key: f.key, label: f.label, kind: f.kind, type: f.type, placeholder: f.placeholder, default: f.default, required: f.required, options: f.options };
+  for (const a of ["min", "max", "step", "maxlength", "pattern"]) if (f[a] !== undefined) o[a] = f[a];
+  return o;
+}
+
+async function inspect(html) {
+  const { win, doc, state, dom } = await loadPage(html);
+  const all = discoverFields(win, doc);
+  const fields = all.filter((f) => !f.unsupported);
+  const unsupported = all.filter((f) => f.unsupported).map((f) => f.label || "file");
+  const acts = discoverActions(win, doc, state, fields.map((f) => f.el));
+  const usable = acts.filter((a) => !a.secondary);
+  const primaries = usable.filter((a) => a.primary);
+  let def = null;
+  if (primaries.length === 1) def = primaries[0].key;
+  else if (usable.length === 1) def = usable[0].key;
+  const notes = [];
+  if (!acts.length && !fields.length) notes.push("Không thấy ô nhập hay nút bấm nào.");
+  if (!usable.length && fields.length) notes.push("Không thấy nút chính — bot sẽ chạy bằng cách điền ô nhập (tool tính khi gõ).");
+  if (unsupported.length) notes.push("Tool có ô chọn file (" + unsupported.join(", ") + ") — bot không điền được ô này.");
+  if (doc.querySelector("canvas")) notes.push("Tool có canvas/biểu đồ — chỉ lấy được phần chữ kết quả.");
+  if (state.skippedScripts.length) notes.push("Không nạp được " + state.skippedScripts.length + " tài nguyên ngoài (CDN lạ / mạng bị chặn).");
+  const scripts = Array.from(doc.querySelectorAll("script")).filter((s) => !s.src && (s.textContent || "").trim()).length;
+  const res = {
+    ok: true,
+    title: clean((doc.title || "") || (doc.querySelector("h1") || {}).textContent || ""),
+    fields: fields.map(publicField),
+    actions: acts.map((a) => ({ key: a.key, text: a.text, primary: a.primary, secondary: a.secondary })),
+    defaultAction: def,
+    inlineScripts: scripts,
+    loadedScripts: state.loadedScripts,
+    skippedScripts: state.skippedScripts,
+    notes,
+    errors: state.errors.slice(0, 5),
+  };
+  win.close();
+  return res;
+}
+
+async function run(html, values, actionKey) {
+  const { win, doc, state } = await loadPage(html);
+  const all = discoverFields(win, doc);
+  const fields = all.filter((f) => !f.unsupported);
+  const acts = discoverActions(win, doc, state, fields.map((f) => f.el));
+  const blockers = fields.map((f) => f.el).concat(acts.filter((a) => !a.secondary).map((a) => a.el));
+  const skip = new Set(fields.map((f) => f.el));
+  fields.forEach((f) => (f.radios || []).forEach((r) => skip.add(r)));
+
+  // phát hiện phần tử "nhảy số liên tục" (đồng hồ...) để loại khỏi kết quả
+  const volatile = new Set();
+  const A = snapshot(win, doc, skip);
+  if (state.intervals > 0) {
+    await sleep(350);
+    const B = snapshot(win, doc, skip);
+    for (const [el, t] of B.byEl) if (A.byEl.has(el) && A.byEl.get(el) !== t) volatile.add(el);
+  }
+  const before = state.intervals > 0 ? snapshot(win, doc, skip) : A;
+  const beforePaths = pathMap(doc);
+  state.alerts.length = 0;
+
+  // điền dữ liệu (giữ nguyên giá trị mặc định với ô khách không gửi)
+  for (const f of fields) {
+    if (Object.prototype.hasOwnProperty.call(values, f.key)) fillField(win, f, values[f.key]);
+  }
+  await settle(state, 2500); // một số tool tính ngay khi gõ
+
+  let target = null;
+  if (actionKey) {
+    const a = acts.find((x) => x.key === actionKey);
+    if (!a) return { ok: false, error: "Không tìm thấy nút '" + actionKey + "' trong tool." };
+    target = a.el;
+  }
+  const preClick = snapshot(win, doc, skip);
+  if (target) {
+    target.click();
+  } else {
+    const form = doc.querySelector("form");
+    if (form && typeof form.requestSubmit === "function" && !acts.some((a) => !a.secondary)) {
+      try { form.requestSubmit(); } catch (_) { /* */ }
+    }
+  }
+  const finished = await settle(state, RUN_TIMEOUT);
+
+  const after = snapshot(win, doc, skip);
+  const afterPaths = pathMap(doc);
+  // so sánh với trạng thái ngay trước khi bấm (loại cả phần tool tự tính khi gõ nếu không có nút) — nhưng vẫn
+  // lấy các thay đổi so với lúc mới nạp nếu không có nút để bấm
+  const base = target ? preClick : before;
+  const basePaths = target ? pathMap(doc) : beforePaths;
+  let blocks = collectResult(win, doc, base, target ? afterPaths : beforePaths, after, afterPaths, volatile, blockers);
+  let fallback = false;
+  if (!blocks.length) {
+    blocks = collectResult(win, doc, before, beforePaths, after, afterPaths, volatile, blockers);
+  }
+  if (!blocks.length && !state.alerts.length) {
+    fallback = true;
+    blocks = fallbackText(doc, after, blockers);
+  }
+  // "Tổng:" xuống dòng rồi mới tới giá trị -> gộp lại thành "Tổng: 15" cho gọn
+  let text = blocks.join("\n\n").trim().replace(/(^|\n)([^\n]{1,40}[:：])\n(?=[^\n])/g, "$1$2 ");
+  if (text.length > RESULT_MAX) text = text.slice(0, RESULT_MAX - 1) + "…";
+  const res = {
+    ok: true,
+    text,
+    alerts: state.alerts.slice(0, 5),
+    fallback,
+    timedOut: !finished,
+    logs: state.logs.slice(-5),
+    errors: state.errors.slice(0, 5),
+  };
+  win.close();
+  return res;
+}
+
+// ------------------------------------------------------------------ main
+function readStdin() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on("data", (c) => chunks.push(c));
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("error", reject);
+  });
+}
+
+function out(obj) {
+  process.stdout.write(JSON.stringify(obj), () => process.exit(0));
+}
+
+const errors = [];
+process.on("unhandledRejection", (e) => { errors.push(String((e && e.message) || e)); });
+process.on("uncaughtException", (e) => { errors.push(String((e && e.message) || e)); });
+
+(async () => {
+  let req;
+  try {
+    req = JSON.parse(await readStdin());
+  } catch (e) {
+    return out({ ok: false, error: "Đầu vào không hợp lệ: " + e.message });
+  }
+  try {
+    const html = String(req.html || "");
+    if (req.mode === "inspect") return out(await inspect(html));
+    if (req.mode === "run") return out(await run(html, req.values || {}, req.action || null));
+    return out({ ok: false, error: "mode không hợp lệ" });
+  } catch (e) {
+    return out({ ok: false, error: String((e && e.message) || e).slice(0, 400) });
+  }
+})();
+'''
+
+
+def _is_html_doc(doc):
+    name = (doc.file_name or "").lower()
+    return name.endswith((".html", ".htm")) or (doc.mime_type or "").lower() == "text/html"
+
+
+KIND_VN = {
+    "text": "chữ", "textarea": "nhiều dòng", "number": "số", "select": "chọn 1", "radio": "chọn 1", "checkbox": "bật/tắt",
+    "multiselect": "chọn nhiều", "range": "thanh trượt", "date": "ngày", "time": "giờ", "editable": "chữ",
+}
+
+
+def tool_schema(t):
+    """Phần bot đã đọc được từ file HTML của tool (ô nhập + nút bấm), lưu sẵn trong DB lúc admin gửi file."""
+    try:
+        sc = json.loads(t["schema"] or "{}")
+        return sc if isinstance(sc, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def tool_summary(sc):
+    """Admin xem lại bot đọc được gì từ file HTML (để kiểm tra trước khi cho khách dùng)."""
+    fields, acts = sc.get("fields") or [], sc.get("actions") or []
+    lines = [f"🔎 <b>Bot đọc được từ file:</b> {len(fields)} ô nhập"]
+    for i, f in enumerate(fields[:12], 1):
+        lines.append(f"   {i}. {esc(_short(f.get('label') or f.get('key'), 40))} <i>({KIND_VN.get(f.get('kind'), 'chữ')})</i>")
+    if len(fields) > 12:
+        lines.append(f"   … và {len(fields) - 12} ô nữa")
+    use = [a for a in acts if not a.get("secondary")]
+    lines.append("🔘 Nút chạy: " + (", ".join(f"<b>{esc(a['text'])}</b>" for a in use[:6]) if use else "<i>không có — tool tự tính khi nhập</i>"))
+    for n in (sc.get("notes") or [])[:3]:
+        lines.append("⚠️ " + esc(_short(n, 140)))
+    for e in (sc.get("errors") or [])[:2]:
+        lines.append("🛠 Lỗi script: <code>" + esc(_short(e, 120)) + "</code>")
+    return "\n".join(lines)
+
+
+_tool_sem = None
+_tool_last = {}  # uid -> thời điểm chạy tool lần gần nhất (chống spam)
+_tool_flags_cache = None
+TOOL_CDN_CACHE = os.path.join(BASE, ".tool_runner", "cdn_cache")  # nơi tool_runner cache thư viện <script src> từ CDN
+
+
+async def _tool_flags():
+    """Cờ khoá tiến trình Node chạy tool: dùng Permission Model của Node (>= 22.13 / 23.5) nếu có —
+    chỉ cho đọc tool_runner.js + node_modules + thư mục cache CDN; cấm ghi file khác, cấm spawn tiến trình / worker.
+    jsdom KHÔNG phải sandbox bảo mật (script trong HTML có thể với tới tiến trình Node), nên đây là lớp chặn thêm."""
+    global _tool_flags_cache
+    if _tool_flags_cache is not None:
+        return _tool_flags_cache
+    d = os.path.dirname(os.path.realpath(TOOL_RUNNER)) or "."
+    os.makedirs(TOOL_CDN_CACHE, exist_ok=True)
+    cache = os.path.realpath(TOOL_CDN_CACHE)
+    nm = os.path.join(os.path.dirname(os.path.abspath(TOOL_RUNNER)), "node_modules")
+    reads = {os.path.realpath(TOOL_RUNNER), os.path.abspath(TOOL_RUNNER), os.path.realpath(nm), nm, cache}  # cả đường dẫn thật lẫn symlink
+    flags = ["--permission", *[f"--allow-fs-read={x}" for x in sorted(reads)], f"--allow-fs-write={cache}"]
+    ok = False
+    try:
+        p = await asyncio.create_subprocess_exec(
+            TOOL_NODE, *flags, "-e", "0", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        )
+        ok = (await asyncio.wait_for(p.wait(), 15)) == 0
+    except (OSError, asyncio.TimeoutError):
+        ok = False
+    if not ok:
+        log.warning("Node trên server không có --permission (cần Node >= 22.13): tool HTML chạy KHÔNG có lớp khoá file / tiến trình. Nên nâng Node.")
+    _tool_flags_cache = flags if ok else []
+    return _tool_flags_cache
+
+
+def _tool_env():
+    """Môi trường tối thiểu cho tiến trình Node: KHÔNG kế thừa BOT_TOKEN / SUNVIW_BOT_SECRET / mã API bank... của bot."""
+    keep = ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "TOOL_ALLOW_NET", "TOOL_CDN_ALLOW")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env["TOOL_CDN_CACHE"] = TOOL_CDN_CACHE
+    return env
+
+
+async def tool_node(req, timeout):
+    """Gọi tool_runner.js (Node + jsdom). Luôn trả dict; lỗi hạ tầng có cờ infra=True."""
+    global _tool_sem
+    setup_err = await tool_setup()
+    if setup_err:
+        return {"ok": False, "infra": True, "error": setup_err}
+    if _tool_sem is None:
+        _tool_sem = asyncio.Semaphore(TOOL_PARALLEL)
+    async with _tool_sem:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                TOOL_NODE, "--max-old-space-size=256", *(await _tool_flags()), TOOL_RUNNER,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                cwd=os.path.dirname(TOOL_RUNNER) or None, env=_tool_env(),
+            )
+        except FileNotFoundError:
+            return {"ok": False, "infra": True, "error": f"Không chạy được Node.js (lệnh “{TOOL_NODE}”)."}
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(json.dumps(req).encode("utf-8")), timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            return {"ok": False, "error": f"Tool chạy quá lâu (hơn {timeout}s) nên đã bị dừng."}
+    txt = out.decode("utf-8", "replace").strip()
+    if not txt:
+        e = err.decode("utf-8", "replace").strip()
+        if "Cannot find module" in e:
+            return {"ok": False, "infra": True, "error": "Thiếu thư viện jsdom — xoá thư mục .tool_runner cạnh bot.py rồi khởi động lại bot để cài lại."}
+        log.warning("tool_runner không trả dữ liệu: %s", e[-400:])
+        return {"ok": False, "error": "Tool bị dừng giữa chừng (hết bộ nhớ hoặc script lỗi nặng)."}
+    try:
+        res = json.loads(txt.splitlines()[-1])
+        return res if isinstance(res, dict) else {"ok": False, "error": "Kết quả không hợp lệ."}
+    except ValueError:
+        return {"ok": False, "error": "Kết quả không hợp lệ."}
+
+
+def _decode_html(raw):
+    for enc in ("utf-8-sig", "utf-16"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
 async def tool_file_received(ctx, user, st, doc):
-    """Admin chính gửi file (dạng Document) ở bước thêm tool -> chuyển sang bước đặt tên."""
+    """Admin chính gửi file (dạng Document) ở bước thêm tool / cập nhật tool.
+    File .html -> bot đọc cấu trúc + logic (tool_runner inspect), khách dùng trực tiếp trong bot.
+    File khác -> giữ kiểu cũ (khách nhận file để tải về)."""
     if not is_main(user["id"]):
         return
     chat, mid = st["chat"], st["msg"]
     back = st.get("back") or PROMPT_BACK[st["type"]]
+    kb_back = K([[B("⬅️ Quay lại", callback_data=back)]])
     if not doc:  # gửi ảnh thường / không phải file
         await edit_or_send(
             ctx.bot, chat, mid,
             f"{prompt_of(st)}\n\n⚠️ <b>Cần gửi dạng FILE (Document).</b> Với ảnh: chọn <b>gửi dạng File</b>.",
-            K([[B("⬅️ Quay lại", callback_data=back)]]),
+            kb_back,
         )
         return
+    if st["type"] == "tool_upd" and not _is_html_doc(doc):
+        await edit_or_send(ctx.bot, chat, mid, f"{prompt_of(st)}\n\n⚠️ Chỉ nhận file <b>.html</b>.", kb_back)
+        return
+    if not _is_html_doc(doc):  # tool kiểu cũ: gửi file cho khách tải về
+        nst = {
+            "type": "tool_name", "chat": chat, "msg": mid, "back": back, "kind": "file",
+            "fid": doc.file_id, "fuid": doc.file_unique_id, "fname": doc.file_name or "tool",
+            "fsize": doc.file_size or 0, "mime": doc.mime_type or "",
+        }
+        ctx.user_data["await"] = nst
+        await edit_or_send(ctx.bot, chat, mid, prompt_of(nst), K([[B("⬅️ Hủy", callback_data=back)]]))
+        return
+
+    # ---- file HTML: tải về, để tool_runner đọc cấu trúc + chạy thử phần khởi tạo
+    if (doc.file_size or 0) > TOOL_HTML_MAX:
+        await edit_or_send(ctx.bot, chat, mid, f"{prompt_of(st)}\n\n⚠️ File quá lớn (tối đa {fmt_size(TOOL_HTML_MAX)}).", kb_back)
+        return
+    await edit_or_send(ctx.bot, chat, mid, f"{prompt_of(st)}\n\n⏳ <i>Đang đọc logic trong file HTML...</i>", kb_back)
+    try:
+        f = await ctx.bot.get_file(doc.file_id)
+        raw = bytes(await f.download_as_bytearray())
+    except TelegramError:
+        log.exception("Không tải được file HTML Share Tool")
+        await edit_or_send(ctx.bot, chat, mid, f"{prompt_of(st)}\n\n⚠️ Không tải được file về, hãy gửi lại.", kb_back)
+        return
+    source = _decode_html(raw)
+    res = await tool_node({"mode": "inspect", "html": source}, 25)
+    if not res.get("ok"):
+        await edit_or_send(ctx.bot, chat, mid, f"{prompt_of(st)}\n\n⚠️ <b>Không đọc được file:</b> {esc(_short(res.get('error'), 300))}", kb_back)
+        return
+    sc = {k: res.get(k) for k in ("fields", "actions", "defaultAction", "title", "notes", "errors")}
+    sc["fields"] = sc["fields"] or []
+    sc["actions"] = sc["actions"] or []
+    if not sc["fields"] and not sc["actions"]:  # không có gì để khách nhập / bấm -> không dùng được
+        await edit_or_send(
+            ctx.bot, chat, mid,
+            f"{prompt_of(st)}\n\n⚠️ <b>Không thấy ô nhập hay nút bấm nào trong file</b> nên bot không chạy được tool này. "
+            f"Hãy kiểm tra lại file .html (logic phải nằm trong thẻ &lt;script&gt; của file).",
+            kb_back,
+        )
+        return
+    now = int(time.time())
+    if st["type"] == "tool_upd":  # thay file cho tool đã có (giữ tên + thống kê)
+        ctx.user_data.pop("await", None)
+        ok = db.execute(
+            "UPDATE share_tools SET kind='html', html=?, schema=?, file_id=?, file_unique_id=?, file_name=?, file_size=?, mime=?, updated=? WHERE id=?",
+            (source, json.dumps(sc, ensure_ascii=False), doc.file_id, doc.file_unique_id, doc.file_name or "tool.html", doc.file_size or len(raw),
+             doc.mime_type or "text/html", now, st.get("tid") or 0),
+        ).rowcount
+        note = ("✅ Đã cập nhật file tool.\n" + tool_summary(sc)) if ok else "⚠️ Tool này không còn nữa."
+        await edit_or_send(ctx.bot, chat, mid, *tools_admin_screen(st.get("page", 0), note))
+        return
     nst = {
-        "type": "tool_name", "chat": chat, "msg": mid, "back": back,
-        "fid": doc.file_id, "fuid": doc.file_unique_id, "fname": doc.file_name or "tool",
-        "fsize": doc.file_size or 0, "mime": doc.mime_type or "",
+        "type": "tool_name", "chat": chat, "msg": mid, "back": back, "kind": "html", "html": source,
+        "schema": json.dumps(sc, ensure_ascii=False), "summary": tool_summary(sc),
+        "fid": doc.file_id, "fuid": doc.file_unique_id, "fname": doc.file_name or "tool.html",
+        "fsize": doc.file_size or len(raw), "mime": doc.mime_type or "text/html",
     }
     ctx.user_data["await"] = nst
     await edit_or_send(ctx.bot, chat, mid, prompt_of(nst), K([[B("⬅️ Hủy", callback_data=back)]]))
+
+
+# ============================== SHARE TOOL: KHÁCH DÙNG TOOL HTML NGAY TRONG BOT ==============================
+# Luồng: chọn tool -> bot hỏi lần lượt từng ô nhập mà file HTML có (tên ô lấy từ nhãn trong HTML) -> chạy chính
+# JavaScript của file (tool_runner.js) -> trả phần kết quả hiện ra trên trang. Dữ liệu đang nhập nằm trong
+# ctx.user_data["toolrun"]; tin nhắn khách gõ được route vào tool_text_in qua ctx.user_data["await"] (type tool_in).
+
+
+def tool_session(ctx):
+    ses = ctx.user_data.get("toolrun")
+    if not ses:
+        return None, None
+    t = db.execute("SELECT * FROM share_tools WHERE id=?", (ses["tid"],)).fetchone()
+    if not t or t["updated"] != ses["ver"] or (t["kind"] or "file") != "html":  # tool bị xóa / admin vừa thay file
+        ctx.user_data.pop("toolrun", None)
+        return None, None
+    return ses, t
+
+
+def _val_short(v, n=40):
+    return esc(_short(v, n))
+
+
+def tool_step_view(t, ses, note=""):
+    """Màn hình của bước hiện tại. Trả (text, kb, cần_gõ_chữ)."""
+    sc = tool_schema(t)
+    fields = sc.get("fields") or []
+    i = ses["i"]
+    head = f"🧰 <b>{esc(t['name'])}</b>\n{LINE}\n"
+    nav = [B("⬅️ Share Tool", callback_data=f"tls:{ses['page']}"), B("🏠 Trang chủ", callback_data="home")]
+    done = [
+        f"✔️ {esc(_short(f.get('label'), 24))}: <code>{_val_short(ses.get('disp', {}).get(f['key'], ses['vals'][f['key']]), 30)}</code>"
+        for f in fields[:i] if f["key"] in ses["vals"]
+    ]
+    done_txt = ("\n".join(done[-6:]) + "\n\n") if done else ""
+    if i >= len(fields):  # hết ô nhập -> chọn nút để chạy
+        acts = [a for a in sc.get("actions") or [] if not a.get("secondary")]
+        pri = [a for a in acts if a.get("primary")] or acts
+        rows = [[B(f"▶️ {_short(a['text'], 30)}", callback_data=f"tla:{sc['actions'].index(a)}")] for a in pri]
+        if fields:
+            rows.append([B("◀️ Sửa bước trước", callback_data="tlp")])
+        rows.append(nav)
+        return head + done_txt + (f"{note}\n\n" if note else "") + "👇 <b>Chọn thao tác để chạy:</b>", K(rows), False
+
+    f = fields[i]
+    kind = f.get("kind")
+    lines = [f"📝 Bước <b>{i + 1}/{len(fields)}</b> · <b>{esc(_short(f.get('label') or f.get('key'), 60))}</b>"]
+    if f.get("placeholder"):
+        lines.append(f"💡 Ví dụ: <code>{_val_short(f['placeholder'], 80)}</code>")
+    rows, typing = [], False
+    default = f.get("default")
+    if kind in ("select", "radio"):
+        lines.append("👇 Chọn một mục:")
+        btns = []
+        for k, o in enumerate((f.get("options") or [])[:TOOL_OPT_MAX]):
+            mark = " ✓" if str(o.get("value")) == str(default) else ""
+            btns.append(B(_short((o.get("label") or o.get("value") or "—"), 26) + mark, callback_data=f"tlv:{i}:{k}"))
+        rows += [btns[j:j + 2] for j in range(0, len(btns), 2)]
+    elif kind == "checkbox":
+        lines.append("👇 Bật hay tắt?")
+        rows.append([B("✅ Bật", callback_data=f"tlv:{i}:1"), B("❌ Tắt", callback_data=f"tlv:{i}:0")])
+    else:
+        typing = True
+        if kind == "multiselect":
+            lines.append("📋 Các mục: " + ", ".join(esc(_short(o.get("label") or o.get("value"), 20)) for o in (f.get("options") or [])[:15]))
+            lines.append("✍️ Gõ các mục muốn chọn, cách nhau bằng dấu phẩy.")
+        elif kind == "number":
+            rng = " · ".join(x for x in (f"từ {f['min']}" if f.get("min") not in (None, "") else "", f"đến {f['max']}" if f.get("max") not in (None, "") else "") if x)
+            lines.append("✍️ Gõ một <b>số</b> rồi gửi vào đây" + (f" ({rng})" if rng else "") + ".")
+        elif kind == "textarea":
+            lines.append("✍️ Gõ hoặc dán dữ liệu rồi gửi vào đây (nhiều dòng được).")
+        else:
+            lines.append("✍️ Gõ giá trị rồi gửi vào đây.")
+        if default not in ("", None):
+            lines.append(f"Mặc định: <code>{_val_short(default, 60)}</code>")
+        if default not in ("", None) or not f.get("required"):
+            rows.append([B("⏭ Giữ mặc định" if default not in ("", None) else "⏭ Bỏ qua", callback_data=f"tlk:{i}")])
+    if i > 0:
+        rows.append([B("◀️ Bước trước", callback_data="tlp")])
+    rows.append(nav)
+    return head + done_txt + (f"{note}\n\n" if note else "") + "\n".join(lines), K(rows), typing
+
+
+async def tool_render(ctx, ses, t, q=None, note=""):
+    """Hiện bước hiện tại (sửa tại tin cũ) và bật / tắt chế độ chờ khách gõ chữ."""
+    text, kb, typing = tool_step_view(t, ses, note)
+    if typing:
+        ctx.user_data["await"] = {"type": "tool_in", "chat": ses["chat"], "msg": ses["msg"], "back": "tls"}
+    else:
+        ctx.user_data.pop("await", None)
+    if q is not None:
+        m = await show(q, ctx, text, kb)
+    else:
+        m = await edit_or_send(ctx.bot, ses["chat"], ses["msg"], text, kb)
+    if m is not None and getattr(m, "message_id", None):
+        ses["msg"] = m.message_id
+        if typing:
+            ctx.user_data["await"]["msg"] = m.message_id
+
+
+async def tool_begin(q, ctx, t, page):
+    sc = tool_schema(t)
+    if not sc.get("fields") and not sc.get("actions"):
+        await show(q, ctx, *tools_screen(page))
+        return "Tool này chưa đọc được ô nhập / nút bấm nào, vui lòng báo admin."
+    ses = {
+        "tid": t["id"], "ver": t["updated"], "page": page, "vals": {}, "i": 0, "act": None,
+        "chat": q.message.chat_id, "msg": q.message.message_id, "busy": False,
+    }
+    ctx.user_data["toolrun"] = ses
+    await tool_advance(ctx, ses, t, q.from_user.id, q)
+
+
+async def tool_advance(ctx, ses, t, uid, q=None, note=""):
+    """Còn ô nhập -> hỏi tiếp. Hết ô: có đúng 1 nút (hoặc tool tự tính) -> chạy luôn; nhiều nút -> hỏi chọn."""
+    sc = tool_schema(t)
+    if ses["i"] < len(sc.get("fields") or []):
+        return await tool_render(ctx, ses, t, q, note)
+    acts = [a for a in sc.get("actions") or [] if not a.get("secondary")]
+    if sc.get("defaultAction"):
+        return await tool_run(ctx, ses, t, uid, sc["defaultAction"], q)
+    if not acts:
+        return await tool_run(ctx, ses, t, uid, None, q)
+    ctx.user_data.pop("await", None)
+    await tool_render(ctx, ses, t, q, note)
+
+
+def tool_result_view(t, ses, res, uid):
+    sc = tool_schema(t)
+    head = f"🧰 <b>{esc(t['name'])}</b>\n{LINE}\n"
+    body = []
+    if not res.get("ok"):
+        body.append("⚠️ " + esc(_short(res.get("error") or "Không chạy được tool.", 300)))
+        if res.get("infra") and not is_main(uid):
+            body = ["⚠️ Tool đang tạm thời không chạy được, vui lòng báo admin."]
+    else:
+        text = (res.get("text") or "").strip()
+        if text:
+            body.append("📊 <b>KẾT QUẢ</b>\n" + esc(text[:3600]))
+        for a in res.get("alerts") or []:
+            body.append("💬 Tool báo: " + esc(_short(a, 300)))
+        if not text and not res.get("alerts"):
+            body.append("⚠️ Tool không trả về kết quả. Hãy kiểm tra lại dữ liệu đã nhập rồi thử lại.")
+        if res.get("timedOut"):
+            body.append("<i>⏱ Tool xử lý hơi lâu, kết quả có thể chưa đầy đủ.</i>")
+        errs = res.get("errors") or []
+        if errs and is_admin(uid):  # lỗi script trong file HTML: chỉ admin thấy để sửa file
+            body.append("🛠 <i>Lỗi script (chỉ admin thấy):</i> <code>" + esc(_short(" | ".join(errs[:3]), 300)) + "</code>")
+    acts = [a for a in sc.get("actions") or [] if not a.get("secondary")]
+    rows = [[B("🔄 Chạy lại", callback_data="tlg"), B("✍️ Nhập mới", callback_data=f"tl:{t['id']}:{ses['page']}")]]
+    if len(acts) > 1:
+        rows.append([B("▶️ Chạy nút khác", callback_data="tlc")])
+    rows.append([B("⬅️ Share Tool", callback_data=f"tls:{ses['page']}"), B("🏠 Trang chủ", callback_data="home")])
+    return head + "\n\n".join(body), K(rows)
+
+
+async def tool_run(ctx, ses, t, uid, action, q=None):
+    """Chạy tool bằng dữ liệu khách đã nhập và hiện kết quả."""
+    if ses.get("busy"):
+        return "⏳ Tool đang chạy, vui lòng đợi."
+    ses["busy"], ses["act"] = True, action
+    ctx.user_data.pop("await", None)
+    try:
+        wait = TOOL_COOLDOWN - (time.time() - _tool_last.get(uid, 0))
+        if wait > 0:
+            await asyncio.sleep(min(wait, TOOL_COOLDOWN))
+        _tool_last[uid] = time.time()
+        wait_txt = f"🧰 <b>{esc(t['name'])}</b>\n{LINE}\n⏳ <i>Đang chạy tool, vui lòng đợi...</i>"
+        if q is not None:
+            m = await show(q, ctx, wait_txt, None)
+        else:
+            m = await edit_or_send(ctx.bot, ses["chat"], ses["msg"], wait_txt, None)
+        if m is not None and getattr(m, "message_id", None):
+            ses["msg"] = m.message_id
+        res = await tool_node({"mode": "run", "html": t["html"] or "", "values": ses["vals"], "action": action}, TOOL_TIMEOUT)
+        if res.get("ok"):
+            now = int(time.time())  # tính 1 lượt dùng
+            db.execute(
+                "INSERT INTO share_tool_dl(tool_id,user_id,cnt,first_at,last_at) VALUES(?,?,1,?,?) "
+                "ON CONFLICT(tool_id,user_id) DO UPDATE SET cnt=cnt+1, last_at=excluded.last_at",
+                (t["id"], uid, now, now),
+            )
+        elif res.get("infra"):
+            log.error("Share Tool #%s không chạy được: %s", t["id"], res.get("error"))
+        text, kb = tool_result_view(t, ses, res, uid)
+        m = await edit_or_send(ctx.bot, ses["chat"], ses["msg"], text, kb)
+        if m is not None and getattr(m, "message_id", None):
+            ses["msg"] = m.message_id
+    finally:
+        ses["busy"] = False
+
+
+async def tool_cb(q, ctx, data, user):
+    """Các nút trong lúc dùng tool: chọn giá trị (tlv) · giữ mặc định (tlk) · bước trước (tlp) · chọn nút chạy (tla) · chạy lại (tlg) · chọn nút khác (tlc)."""
+    uid = user["id"]
+    ses, t = tool_session(ctx)
+    if not ses:
+        await show(q, ctx, *tools_screen(0))
+        return "Phiên dùng tool đã hết hạn, hãy chọn lại tool."
+    if ses.get("busy"):
+        return "⏳ Tool đang chạy, vui lòng đợi."
+    ses["chat"], ses["msg"] = q.message.chat_id, q.message.message_id
+    sc = tool_schema(t)
+    fields = sc.get("fields") or []
+    p = data.split(":")
+    cmd = p[0]
+    if cmd == "tlp":
+        ses["i"] = max(0, min(ses["i"], len(fields)) - 1)
+        return await tool_advance(ctx, ses, t, uid, q)
+    if cmd == "tlc":  # chạy nút khác với cùng dữ liệu
+        ses["i"] = len(fields)
+        ctx.user_data.pop("await", None)
+        return await tool_render(ctx, ses, t, q)
+    if cmd == "tlg":  # chạy lại bằng dữ liệu cũ
+        return await tool_run(ctx, ses, t, uid, ses.get("act"), q)
+    if cmd == "tla":
+        acts = sc.get("actions") or []
+        if len(p) < 2 or not p[1].isdigit() or int(p[1]) >= len(acts):
+            return
+        return await tool_run(ctx, ses, t, uid, acts[int(p[1])]["key"], q)
+    # tlv / tlk: thuộc ô đang hỏi
+    if len(p) < 2 or not p[1].isdigit() or int(p[1]) != ses["i"] or ses["i"] >= len(fields):
+        return await tool_advance(ctx, ses, t, uid, q)  # nút của bước cũ: hiện lại bước hiện tại
+    f = fields[ses["i"]]
+    if cmd == "tlk":
+        ses["vals"].pop(f["key"], None)
+        ses.setdefault("disp", {}).pop(f["key"], None)
+    elif cmd == "tlv" and len(p) > 2 and p[2].isdigit():
+        k = int(p[2])
+        if f.get("kind") == "checkbox":
+            ses["vals"][f["key"]] = "1" if k == 1 else "0"
+            ses.setdefault("disp", {})[f["key"]] = "Bật" if k == 1 else "Tắt"
+        else:
+            opts = (f.get("options") or [])[:TOOL_OPT_MAX]
+            if k >= len(opts):
+                return
+            ses["vals"][f["key"]] = opts[k].get("value", "")
+            ses.setdefault("disp", {})[f["key"]] = opts[k].get("label") or opts[k].get("value", "")
+    else:
+        return
+    ses["i"] += 1
+    await tool_advance(ctx, ses, t, uid, q)
+
+
+async def tool_text_in(ctx, uid, st, text):
+    """Khách gõ giá trị cho ô đang hỏi."""
+    ses, t = tool_session(ctx)
+    if not ses or ses.get("busy"):
+        return
+    sc = tool_schema(t)
+    fields = sc.get("fields") or []
+    if ses["i"] >= len(fields):
+        return
+    f = fields[ses["i"]]
+    if f.get("kind") in ("select", "radio", "checkbox") or not text:
+        return  # ô chọn bằng nút: bỏ qua chữ gõ
+    ses["chat"], ses["msg"] = st["chat"], st["msg"]
+    if len(text) > TOOL_FIELD_MAX:
+        return await tool_render(ctx, ses, t, None, f"⚠️ Quá dài ({len(text)}/{TOOL_FIELD_MAX} ký tự). Hãy rút gọn.")
+    if f.get("kind") == "number":
+        num = text.replace(" ", "").replace(",", ".")
+        if not re.fullmatch(r"-?\d+(\.\d+)?", num):
+            return await tool_render(ctx, ses, t, None, "⚠️ Ô này cần nhập <b>số</b>.")
+        text = num
+    ses["vals"][f["key"]] = text
+    ses["i"] += 1
+    await tool_advance(ctx, ses, t, uid, None)
 
 
 # ============================== FEEDBACK (ảnh + nội dung -> admin duyệt -> đăng lên box) ==============================
@@ -3195,7 +4539,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     doc = m.document
     caption = (m.caption or "").strip()
     await safe_delete(m)  # file_id vẫn dùng được sau khi xóa tin gốc
-    if st and st["type"] in ("tool_file", "tool_name"):  # admin chính đang gửi file cho Share Tool
+    if st and st["type"] in ("tool_file", "tool_name", "tool_upd"):  # admin chính đang gửi file cho Share Tool
         await tool_file_received(ctx, get_user(m.from_user), st, doc)
         return
     if not st or st["type"] not in ("fb_photo", "fb_text", "bc", "bc_text"):
@@ -3901,6 +5245,7 @@ async def post_init(app):
         await sync_once(app)
     _loops.append(asyncio.ensure_future(sync_loop(app)))
     _loops.append(asyncio.ensure_future(purchase_recovery_loop(app)))
+    _loops.append(asyncio.ensure_future(tool_warmup()))  # chuẩn bị sẵn môi trường chạy tool HTML (cài jsdom lần đầu)
     if EXPIRY_REMIND:
         _loops.append(asyncio.ensure_future(expiry_loop(app)))
         log.info("⏰ Nhắc khách key sắp hết hạn: BẬT (trước %sh)", EXPIRY_REMIND // 3600)
@@ -5260,7 +6605,7 @@ def admin_help(uid):
             f"   📸 Muốn kèm ảnh (tối đa {FB_PHOTOS_MAX}): bấm nút <b>Thông Báo Toàn Bot</b> hoặc gõ <code>/broadcast</code> rồi gửi ảnh"
         )
     if is_main(uid):
-        out.append("📤 <b>Share Tool</b> (gửi file + đặt tên để khách tải về)\n<i>Mở bằng <code>/admin</code> → 📤 Share Tool.</i>")
+        out.append("📤 <b>Share Tool</b> (gửi file .html + đặt tên, bot chạy tool cho khách dùng ngay trong bot)\n<i>Mở bằng <code>/admin</code> → 📤 Share Tool.</i>")
     out.append("<code>/id</code>  xem ID của bạn / ID của chat (gõ trong box để lấy ID box)")
     out.append(
         f"{LINE}\n<i>Game, giá gói, link game, CSKH, box... chỉnh ở <b>panel sunviw → tab Bot Tele</b>. "
