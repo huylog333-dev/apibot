@@ -288,6 +288,9 @@ CREATE INDEX IF NOT EXISTS idx_pur_status ON purchases(status);
 CREATE TABLE IF NOT EXISTS order_msgs(
     order_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, msg_id INTEGER NOT NULL,
     PRIMARY KEY(order_id, chat_id, msg_id));
+CREATE TABLE IF NOT EXISTS fb_msgs(
+    fb_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, msg_id INTEGER NOT NULL,
+    PRIMARY KEY(fb_id, chat_id, msg_id));
 CREATE TABLE IF NOT EXISTS bank_tx(
     tx_id TEXT PRIMARY KEY, order_id INTEGER, amount INTEGER NOT NULL DEFAULT 0,
     descr TEXT, status TEXT NOT NULL, at INTEGER);
@@ -1442,6 +1445,20 @@ async def clear_order_msgs(bot, oid, also=None):
     if also:
         targets.add(tuple(also))
     db.execute("DELETE FROM order_msgs WHERE order_id=?", (oid,))
+    await drop_admin_msgs(bot, targets)
+
+
+async def clear_fb_msgs(bot, fid, also=None):
+    """Xóa tin yêu cầu duyệt feedback #fid (cả album ảnh + thẻ có nút) ở mọi admin. also như clear_order_msgs."""
+    targets = {(r["chat_id"], r["msg_id"]) for r in db.execute("SELECT chat_id,msg_id FROM fb_msgs WHERE fb_id=?", (fid,))}
+    if also:
+        targets.add(tuple(also))
+    db.execute("DELETE FROM fb_msgs WHERE fb_id=?", (fid,))
+    await drop_admin_msgs(bot, targets)
+
+
+async def drop_admin_msgs(bot, targets):
+    """Xóa các tin duyệt (chat_id, msg_id). Không xóa được (tin quá cũ) -> gỡ nút."""
 
     async def one(chat_id, msg_id):
         try:
@@ -2836,8 +2853,11 @@ async def route(q, ctx, data):
             return "⛔ Bạn không có quyền duyệt feedback."
         approve = data.startswith("fa:ok:")
         fid = int(data.split(":")[2])
+        here = (q.message.chat_id, q.message.message_id)
         fb = claim_feedback(fid)
         if not fb:
+            if fb_decided(fid):  # đã có người xử lý -> dọn nốt tin còn sót
+                await clear_fb_msgs(ctx.bot, fid, also=here)
             return "Feedback này đã được xử lý hoặc không còn hiệu lực."
         if approve:
             try:
@@ -2852,16 +2872,12 @@ async def route(q, ctx, data):
             "UPDATE feedback SET status=?, handled_by=?, handled_at=? WHERE id=?",
             ("approved" if approve else "rejected", uid, int(time.time()), fid),
         )
-        stamp = ("✅ <b>ĐÃ DUYỆT &amp; ĐĂNG LÊN BOX</b>" if approve else "❌ <b>ĐÃ TỪ CHỐI</b>") + f" bởi {esc(q.from_user.full_name)} · {fmt_time(time.time())}"
+        await clear_fb_msgs(ctx.bot, fid, also=here)  # xóa tin yêu cầu feedback ở TẤT CẢ admin (cả người vừa bấm)
         try:
-            if q.message.photo:  # feedback 1 ảnh: thẻ là chú thích của ảnh
-                await q.edit_message_caption(caption=f"{q.message.caption_html}\n\n{stamp}", reply_markup=None)
-            else:  # nhiều ảnh: thẻ là tin chữ nằm dưới album
-                await q.edit_message_text(f"{q.message.text_html}\n\n{stamp}", reply_markup=None)
-        except TelegramError:
-            pass
-        await notify_user_feedback(ctx.bot, db.execute("SELECT * FROM feedback WHERE id=?", (fid,)).fetchone())
-        return
+            await notify_user_feedback(ctx.bot, db.execute("SELECT * FROM feedback WHERE id=?", (fid,)).fetchone())
+        except TelegramError as e:  # khách chặn bot...: feedback đã chốt, chỉ không báo được
+            log.warning("Không báo được kết quả feedback #%s cho khách: %s", fid, e)
+        return ("~✅ Đã duyệt & đăng box" if approve else "~❌ Đã từ chối") + f" feedback #{fid}"
 
     # ---------- Share Tool: khách xem danh sách tool, bấm vào để nhận file ----------
     if data == "tls" or data.startswith("tls:"):
@@ -5480,13 +5496,32 @@ async def delete_fb_album(bot, chat, fb):
         await delete_by_id(bot, chat, m)
 
 
+def fb_decided(fid):
+    """True nếu feedback đã chốt (duyệt / từ chối / không còn) -> không cần tin yêu cầu duyệt nữa.
+    'approving' (đang đăng box, lỗi thì quay lại chờ) chưa tính là đã chốt."""
+    r = db.execute("SELECT status FROM feedback WHERE id=?", (fid,)).fetchone()
+    return not r or r["status"] not in ("pending", "approving")
+
+
 async def send_fb_media(bot, chat_id, fb, caption, kb=None):
-    """Gửi ảnh feedback cho admin. 1 ảnh: ảnh + chú thích + nút. Nhiều ảnh: album rồi tin chữ (nội dung + nút)."""
+    """Gửi ảnh feedback cho admin. 1 ảnh: ảnh + chú thích + nút. Nhiều ảnh: album rồi tin chữ (nội dung + nút).
+    GHI NHỚ id mọi tin đã gửi để khi 1 admin duyệt / từ chối thì xóa ở TẤT CẢ admin."""
+    fid = fb["id"]
+    if fb_decided(fid):
+        return
+
+    def remember(m):
+        db.execute("INSERT OR IGNORE INTO fb_msgs(fb_id,chat_id,msg_id) VALUES(?,?,?)", (fid, chat_id, m.message_id))
+
     ids = fb_photo_ids(fb)
     if len(ids) <= 1:
-        return await bot.send_photo(chat_id, ids[0], caption=caption, reply_markup=kb)
-    await bot.send_media_group(chat_id, [InputMediaPhoto(i) for i in ids[:FB_PHOTOS_MAX]])
-    return await bot.send_message(chat_id, caption, reply_markup=kb)
+        remember(await bot.send_photo(chat_id, ids[0], caption=caption, reply_markup=kb))
+    else:
+        for m in await bot.send_media_group(chat_id, [InputMediaPhoto(i) for i in ids[:FB_PHOTOS_MAX]]):
+            remember(m)
+        remember(await bot.send_message(chat_id, caption, reply_markup=kb))
+    if fb_decided(fid):  # admin khác đã xử lý trong lúc đang gửi -> dọn luôn tin vừa gửi
+        await clear_fb_msgs(bot, fid)
 
 
 FB_IMG_MIMES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
