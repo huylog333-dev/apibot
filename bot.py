@@ -33,7 +33,7 @@ from telegram import InlineKeyboardButton as B
 from telegram import InlineKeyboardMarkup as K
 from telegram import InputMediaPhoto, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter, TelegramError
+from telegram.error import BadRequest, ChatMigrated, Forbidden, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -255,6 +255,13 @@ CREATE TABLE IF NOT EXISTS giftcodes(
     used_count INTEGER NOT NULL DEFAULT 0, created_by INTEGER, created INTEGER);
 CREATE TABLE IF NOT EXISTS giftcode_uses(
     code TEXT NOT NULL, user_id INTEGER NOT NULL, at INTEGER, PRIMARY KEY(code, user_id));
+CREATE TABLE IF NOT EXISTS gift_posts(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, grp TEXT NOT NULL, part INTEGER NOT NULL DEFAULT 1,
+    chat_id INTEGER NOT NULL, msg_id INTEGER NOT NULL, codes TEXT NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 1, reward TEXT, h TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS gift_post_codes(
+    code TEXT NOT NULL, post_id INTEGER NOT NULL, PRIMARY KEY(code, post_id));
+CREATE INDEX IF NOT EXISTS idx_gift_posts_grp ON gift_posts(grp);
 CREATE TABLE IF NOT EXISTS logs(
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
     detail TEXT, extra TEXT, amount INTEGER NOT NULL DEFAULT 0, at INTEGER);
@@ -695,7 +702,8 @@ GIFT_USAGE = (
     f"<code>/gifcode key lc79 6h [lượt] [MÃ]</code>  tặng 1 key theo GIỜ (1h – {GIFT_HOURS_MAX}h)\n"
     f"<code>/gifcode key lc79 6h 1 x50</code>  tạo HÀNG LOẠT 50 mã (xN, tối đa {GIFT_BULK_MAX}) — mã ngẫu nhiên, thêm <code>box</code> cuối lệnh để đăng cả lô lên box\n"
     "<i>lượt = số lượng được nhập / mã (mặc định 1). Hoặc dùng nút trong /admin → Tạo Gifcode.\n"
-    "Thêm <code>box</code> ở CUỐI lệnh để đăng gifcode lên box, vd: <code>/gifcode money 50000 10 box</code></i>"
+    "Thêm <code>box</code> ở CUỐI lệnh để đăng gifcode lên box, vd: <code>/gifcode money 50000 10 box</code>\n"
+    "Tin trên box TỰ CẬP NHẬT: mã nào hết lượt thì biến mất khỏi tin; dùng hết cả đợt thì hiện lại toàn bộ mã kèm ghi chú đã dùng hết.</i>"
 )
 
 
@@ -728,15 +736,20 @@ def gift_lookup(code, uid, c=None):
     return g, None
 
 
+_gift_dirty = set()  # mã gifcode vừa đổi số lượt (nhập / trả lượt / xóa) -> job nền sửa lại tin đã đăng lên box (gift_box_loop)
+
+
 def gift_take(c, g, uid):
     c.execute("UPDATE giftcodes SET used_count=used_count+1 WHERE code=?", (g["code"],))
     c.execute("INSERT INTO giftcode_uses(code,user_id,at) VALUES(?,?,?)", (g["code"], uid, int(time.time())))
+    _gift_dirty.add(g["code"])
 
 
 def gift_release(c, code, uid):
     """Trả lại 1 lượt gifcode (đơn nạp bị hủy / từ chối)."""
     if c.execute("DELETE FROM giftcode_uses WHERE code=? AND user_id=?", (code, uid)).rowcount:
         c.execute("UPDATE giftcodes SET used_count=MAX(used_count-1,0) WHERE code=?", (code,))
+        _gift_dirty.add(code)
 
 
 def release_waiting(c, uid, oid=None):
@@ -895,10 +908,11 @@ def mask_user(name):
     return n[:2] + "***" + n[-2:]
 
 
-async def post_box(bot, text):
-    """Đăng thông báo công khai lên box -> True nếu đăng được. Lỗi chỉ ghi log, không ảnh hưởng thao tác của khách."""
+async def box_send(bot, fn):
+    """Chạy `await fn(target, extra)` với box thông báo -> kết quả của fn, hoặc None nếu chưa cấu hình / lỗi.
+    Tự thử thêm ID dạng -100… và ID nhóm vừa nâng cấp. Lỗi chỉ ghi log, không ảnh hưởng thao tác của khách."""
     if NOTIFY_CHAT is None:
-        return False
+        return None
     extra = {"message_thread_id": NOTIFY_THREAD_ID} if NOTIFY_THREAD_ID else {}
     targets = [NOTIFY_CHAT]
     if isinstance(NOTIFY_CHAT, int) and NOTIFY_CHAT < 0 and not str(NOTIFY_CHAT).startswith("-100"):
@@ -907,8 +921,7 @@ async def post_box(bot, text):
     err = None
     for target in targets:  # targets có thể được thêm ID mới trong vòng lặp (nhóm vừa nâng cấp)
         try:
-            await bot.send_message(target, text, **extra)
-            return True
+            return await fn(target, extra)
         except ChatMigrated as e:
             err = e
             if e.new_chat_id not in targets:
@@ -916,7 +929,17 @@ async def post_box(bot, text):
         except TelegramError as e:
             err = e
     log.warning("Đăng thông báo lên box lỗi: %s (kiểm tra NOTIFY_CHAT_ID / FEEDBACK_CHAT_ID và quyền gửi tin của bot)", err)
-    return False
+    return None
+
+
+async def post_box_msg(bot, text):
+    """Đăng 1 tin chữ lên box -> Message đã gửi (để nhớ mã tin mà sửa sau này), hoặc None nếu không đăng được."""
+    return await box_send(bot, lambda t, ex: bot.send_message(t, text, **ex))
+
+
+async def post_box(bot, text):
+    """Đăng thông báo công khai lên box -> True nếu đăng được. Lỗi chỉ ghi log, không ảnh hưởng thao tác của khách."""
+    return await post_box_msg(bot, text) is not None
 
 
 def box_task(ctx, text):
@@ -940,7 +963,7 @@ async def post_box_many(bot, texts):
 def gift_box_note(ok, total):
     """Câu báo kết quả sau khi đăng lô gifcode lên box."""
     if total and ok == total:
-        return "📢 Đã đăng cả lô gifcode lên box."
+        return "📢 Đã đăng cả lô gifcode lên box (tự cập nhật khi có người nhập)."
     if ok:
         return f"⚠️ Mới đăng được {ok}/{total} tin lên box — kiểm tra quyền gửi tin của bot rồi thử lại ở 🎟 DS Gifcode."
     return "⚠️ Chưa đăng được lên box (chưa cấu hình FEEDBACK_CHAT_ID / NOTIFY_CHAT_ID, hoặc bot chưa có quyền gửi tin)."
@@ -954,6 +977,176 @@ def gift_batch_kb(batch, posted=False):
         [B("🛠 Bảng admin", callback_data="adm")],
     ]
     return K(rows)
+
+
+# ---------- Gifcode đã đăng lên box: TỰ CẬP NHẬT khi có người nhập ----------
+# Mỗi tin gifcode đăng lên box được nhớ lại (bảng gift_posts). Khi có người nhập mã, bot SỬA lại chính tin đó:
+#   · còn mã  -> chỉ liệt kê các mã CHƯA dùng hết + 1 dòng ghi chú bên dưới
+#   · hết mã  -> hiện lại TOÀN BỘ mã đã tạo (gạch ngang) + dòng "đã được sử dụng hết"
+# Nội dung luôn dựng lại từ số lượt hiện tại trong DB -> đơn nạp bị hủy / hết hạn giữ mã (trả lượt) thì mã tự hiện lại.
+# Mã nhiều lượt (vd 10 lượt) chỉ biến mất khỏi tin khi đã dùng HẾT lượt của mã đó.
+GIFT_BOX_TICK = 3  # giây: gom nhiều lần nhập liên tiếp thành 1 lần sửa tin (tránh dính giới hạn tốc độ của Telegram)
+
+
+def gift_left(codes):
+    """{mã: số lượt còn lại} cho các mã còn trong DB (mã đã bị admin xóa thì không có trong kết quả)."""
+    out = {}
+    for i in range(0, len(codes), 400):
+        part = codes[i : i + 400]
+        q = ",".join("?" * len(part))
+        for r in db.execute(f"SELECT code, max_uses, used_count FROM giftcodes WHERE code IN ({q})", part):
+            out[r["code"]] = max(0, r["max_uses"] - r["used_count"])
+    return out
+
+
+def gift_post_text(grp, n, left, bot_user=None):
+    """Nội dung tin thứ n (từ 1) của 1 lần đăng gifcode lên box, dựng từ số lượt hiện tại.
+    grp = {"all": [mọi mã], "parts": [[mã tin 1], [mã tin 2], ...], "uses": lượt / mã, "reward": HTML phần thưởng}; left = gift_left(grp["all"])."""
+    parts, allc, uses = grp["parts"], grp["all"], grp["uses"]
+    total, multi = len(allc), len(allc) > 1
+    alive = sum(1 for c in allc if left.get(c, 0) > 0)
+    mine = parts[n - 1]
+    where = f"<b>@{esc(bot_user)}</b>" if bot_user else "bot"
+    head = "🎁 <b>GIFCODE MỚI</b>" if alive else "🎁 <b>GIFCODE</b>"
+    if multi:
+        head += f" · còn {alive}/{total} mã" if alive else f" · {total} mã"
+    if len(parts) > 1:
+        head += f" · phần {n}/{len(parts)}"
+    if not alive:
+        head += " · ĐÃ HẾT"
+    lines = [head, LINE]
+    if not alive:  # hết sạch: hiện lại TOÀN BỘ mã đã tạo (gạch ngang) + ghi chú đã dùng hết
+        if n == 1:
+            lines += [f"Phần thưởng{' mỗi mã' if multi else ''}: {grp['reward']}", LINE]
+        lines += [f"<s>{c}</s>" if multi else f"🎟 Mã: <s>{c}</s>" for c in mine]
+        if all(c in left for c in allc):
+            lines += [LINE, "❌ <b>Tất cả code đã được sử dụng hết.</b>" if multi else "❌ <b>Code đã được sử dụng hết.</b>"]
+        else:  # có mã bị admin xóa -> không nói là "đã dùng hết"
+            lines += [LINE, "❌ <b>Gifcode đã kết thúc.</b>"]
+        return "\n".join(lines)
+    live = [c for c in mine if left.get(c, 0) > 0]
+    if multi:
+        if n == 1:
+            lines += [f"Phần thưởng mỗi mã: {grp['reward']}", f"🔢 Mỗi mã nhập tối đa: <b>{uses}</b> lượt (mỗi khách 1 lần / mã)", LINE]
+        if live:
+            lines += [f"<code>{c}</code>" for c in live]
+            lines += [LINE, "ℹ️ Những code còn lại trong tin nhắn này là code <b>chưa được dùng</b>."]
+        else:
+            lines.append("✅ Các code ở phần này đã được dùng hết — xem các phần còn lại.")
+    else:
+        c = mine[0]
+        lines += [f"🎟 Mã: <code>{c}</code>", grp["reward"], f"🔢 Còn lại: <b>{left[c]}/{uses}</b> lượt (mỗi khách nhập 1 lần)"]
+    if n == len(parts):
+        lines += ([] if multi and live else [LINE]) + [
+            f"👉 Vào {where} → <b>Nạp Tiền</b> hoặc <b>Mua Key</b> → 🎁 <b>Nhập Gifcode</b>",
+            "⚡ Số lượng có hạn, nhập sớm nhé!",
+        ]
+    return "\n".join(lines)
+
+
+def gift_post_save(gid, msg, n, codes, uses, reward, text):
+    """Ghi nhớ 1 tin gifcode vừa đăng lên box (để sau này sửa lại khi có người nhập)."""
+    h = hashlib.md5(text.encode("utf-8")).hexdigest()
+    with tx() as c:
+        pid = c.execute(
+            "INSERT INTO gift_posts(grp,part,chat_id,msg_id,codes,uses,reward,h,created) VALUES(?,?,?,?,?,?,?,?,?)",
+            (gid, n, msg.chat_id, msg.message_id, json.dumps(codes), uses, reward, h, int(time.time())),
+        ).lastrowid
+        c.executemany("INSERT OR IGNORE INTO gift_post_codes(code,post_id) VALUES(?,?)", [(x, pid) for x in codes])
+
+
+def gift_post_drop(pid):
+    db.execute("DELETE FROM gift_post_codes WHERE post_id=?", (pid,))
+    db.execute("DELETE FROM gift_posts WHERE id=?", (pid,))
+
+
+async def post_gift_box(bot, codes, gft, uses, bot_user=None):
+    """Đăng gifcode (1 mã hoặc cả lô) lên box và NHỚ mã tin để tự sửa khi có người nhập -> (số tin đã đăng, tổng số tin)."""
+    codes = list(codes)
+    parts = [codes[i : i + GIFT_CHUNK] for i in range(0, len(codes), GIFT_CHUNK)]
+    grp = {"all": codes, "parts": parts, "uses": uses, "reward": gift_reward_text(gft)}
+    gid, left, ok = secrets.token_hex(6), gift_left(codes), 0
+    try:
+        for n, part in enumerate(parts, 1):
+            if n > 1:
+                await asyncio.sleep(1.2)  # cách nhau để không dính giới hạn tốc độ
+            text = gift_post_text(grp, n, left, bot_user)
+            m = await post_box_msg(bot, text)
+            if m is None:
+                break  # dừng ngay để không đăng thiếu giữa chừng mà không biết
+            gift_post_save(gid, m, n, part, uses, grp["reward"], text)
+            ok += 1
+    finally:
+        _gift_dirty.update(codes)  # có người nhập ngay trong lúc đang đăng -> job nền sửa lại cho khớp
+    return ok, len(parts)
+
+
+async def gift_box_refresh(bot, codes):
+    """Sửa lại các tin trên box có chứa những mã này cho khớp số lượt hiện tại."""
+    gids = {
+        r["grp"]
+        for code in codes
+        for r in db.execute("SELECT p.grp FROM gift_post_codes x JOIN gift_posts p ON p.id=x.post_id WHERE x.code=?", (code,))
+    }
+    if not gids:
+        return
+    bot_user = await bot_username(bot)
+    for gid in gids:
+        rows = db.execute("SELECT * FROM gift_posts WHERE grp=? ORDER BY part", (gid,)).fetchall()
+        if not rows:
+            continue
+        parts = [json.loads(r["codes"]) for r in rows]
+        grp = {"all": [c for p in parts for c in p], "parts": parts, "uses": rows[0]["uses"], "reward": rows[0]["reward"]}
+        left = gift_left(grp["all"])
+        for n, r in enumerate(rows, 1):
+            text = gift_post_text(grp, n, left, bot_user)
+            h = hashlib.md5(text.encode("utf-8")).hexdigest()
+            if h == r["h"]:
+                continue  # nội dung không đổi (vd đăng xong chưa ai nhập) -> khỏi sửa
+            try:
+                await bot.edit_message_text(text, chat_id=r["chat_id"], message_id=r["msg_id"])
+            except RetryAfter as e:
+                await asyncio.sleep(_retry_secs(e) + 1)
+                _gift_dirty.update(grp["all"])  # thử lại ở nhịp sau
+                break
+            except BadRequest as e:
+                err = str(e).lower()
+                if "not modified" in err:
+                    pass
+                elif "not found" in err or "can't be edited" in err or "chat not found" in err:  # tin đã bị xóa -> thôi theo dõi
+                    gift_post_drop(r["id"])
+                    continue
+                else:
+                    log.warning("Sửa tin gifcode trên box lỗi: %s", e)
+                    continue
+            except Forbidden:  # bot bị đuổi / bị cấm gửi tin ở box
+                gift_post_drop(r["id"])
+                continue
+            except TelegramError as e:
+                log.warning("Sửa tin gifcode trên box lỗi: %s", e)
+                if isinstance(e, NetworkError):
+                    _gift_dirty.update(grp["all"])
+                continue
+            db.execute("UPDATE gift_posts SET h=? WHERE id=?", (h, r["id"]))
+            await asyncio.sleep(0.4)
+
+
+async def gift_box_loop(app):
+    """Job nền: gom các mã vừa đổi số lượt (có người nhập / trả lượt / admin xóa) rồi sửa lại tin gifcode tương ứng trên box."""
+    old = int(time.time()) - 90 * 86400  # dọn bản ghi đăng box quá 90 ngày
+    db.execute("DELETE FROM gift_post_codes WHERE post_id IN (SELECT id FROM gift_posts WHERE created<?)", (old,))
+    db.execute("DELETE FROM gift_posts WHERE created<?", (old,))
+    while True:
+        try:
+            await asyncio.sleep(GIFT_BOX_TICK)
+            if _gift_dirty:
+                codes = list(_gift_dirty)
+                _gift_dirty.clear()
+                await gift_box_refresh(app.bot, codes)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Lỗi job cập nhật gifcode trên box")
 
 
 def deposit_box_text(name, amount, bonus):
@@ -1349,7 +1542,8 @@ def build_prompts():
                 f"📸 Muốn <b>kèm ảnh</b>: gửi tối đa <b>{FB_PHOTOS_MAX} ảnh</b> (chọn nhiều ảnh cùng lúc hoặc gửi từng ảnh; "
                 f"ảnh thường hay <b>file</b> .jpg/.png đều được). Viết nội dung ở phần <b>chú thích</b> của ảnh, "
                 f"hoặc gửi ảnh xong rồi gõ nội dung.\n\n"
-                f"Bot sẽ cho bạn xem trước và xin xác nhận trước khi gửi tới <b>tất cả khách</b>."
+                f"Bot sẽ cho bạn xem trước và xin xác nhận trước khi gửi tới <b>tất cả khách</b> "
+                f"(có thể chọn gửi toàn bot <b>và đăng lên box</b> cùng lúc)."
             ),
             "bc_text": (
                 f"📢 <b>THÔNG BÁO TOÀN BOT</b>\n{LINE}\n"
@@ -2837,14 +3031,15 @@ async def route(q, ctx, data):
                 return "Phiên soạn đã hết hạn, hãy soạn lại."
             await bc_preview(ctx, q.message.chat_id, q.message.message_id, prev_wait["photos"], "")
             return
-        if data == "bc:ok":
+        if data in ("bc:ok", "bc:okb"):  # bc:okb = vừa gửi toàn bot vừa đăng lên box
             d = ctx.user_data.pop("bc_draft", None)
             if not d:
                 await show(q, ctx, *admin_panel(uid))
                 return "Nội dung đã hết hạn, hãy soạn lại."
+            to_box = data == "bc:okb" and NOTIFY_CHAT is not None
             await bc_del_msgs(ctx.bot, d)  # xóa ảnh xem trước ở chat admin cho gọn
-            await show(q, ctx, f"📤 <b>Đang gửi thông báo...</b>\n{LINE}\nBạn có thể làm việc khác, bot sẽ báo khi xong.")
-            bg(run_bot_broadcast(ctx.bot, q.message.chat_id, q.message.message_id, d["text"], q.from_user.full_name, d["photos"]))
+            await show(q, ctx, f"📤 <b>Đang gửi thông báo{' + đăng lên box' if to_box else ''}...</b>\n{LINE}\nBạn có thể làm việc khác, bot sẽ báo khi xong.")
+            bg(run_bot_broadcast(ctx.bot, q.message.chat_id, q.message.message_id, d["text"], q.from_user.full_name, d["photos"], to_box))
             return
 
     # ---------- Feedback: admin duyệt / từ chối ----------
@@ -5895,31 +6090,39 @@ def bc_text_kb():
     return K([[B("📤 Gửi chỉ ảnh (không kèm chữ)", callback_data="bc:np")], [B("❌ Hủy", callback_data="adm")]])
 
 
-async def bc_send(bot, chat_id, text, photos=None, kb=None, acc=None):
+async def bc_send(bot, chat_id, text, photos=None, kb=None, acc=None, extra=None):
     """Gửi 1 thông báo tới 1 chat -> danh sách Message đã gửi. photos = list file_id (str) hoặc bytes (tối đa FB_PHOTOS_MAX).
     · Không ảnh : 1 tin chữ + nút.
     · 1 ảnh     : ảnh kèm chú thích (chữ) + nút.
     · Nhiều ảnh : album, chữ nằm ở chú thích ảnh đầu (album Telegram không gắn được nút).
     · Chữ dài hơn BC_CAP: ảnh gửi trước, chữ + nút thành tin riêng ngay sau.
-    acc (list, tùy chọn): mỗi tin gửi xong được thêm vào đây NGAY -> lỗi giữa chừng vẫn biết đã gửi những tin nào (để xóa lại được)."""
+    acc (list, tùy chọn): mỗi tin gửi xong được thêm vào đây NGAY -> lỗi giữa chừng vẫn biết đã gửi những tin nào (để xóa lại được).
+    extra (dict, tùy chọn): tham số gửi thêm, vd {"message_thread_id": ...} khi gửi vào 1 chủ đề của box."""
     msg = bc_message(text)
     photos = list(photos or [])[:FB_PHOTOS_MAX]
     sent = acc if acc is not None else []
+    ex = extra or {}
     if not photos:
-        sent.append(await bot.send_message(chat_id, msg, reply_markup=kb))
+        sent.append(await bot.send_message(chat_id, msg, reply_markup=kb, **ex))
         return sent
     caption = msg if len(msg) <= BC_CAP else None
     if len(photos) == 1:
-        sent.append(await bot.send_photo(chat_id, photos[0], caption=caption, reply_markup=kb if caption else None))
+        sent.append(await bot.send_photo(chat_id, photos[0], caption=caption, reply_markup=kb if caption else None, **ex))
     else:
         media = [
             InputMediaPhoto(p, caption=caption, parse_mode=ParseMode.HTML) if (i == 0 and caption) else InputMediaPhoto(p)
             for i, p in enumerate(photos)
         ]
-        sent += list(await bot.send_media_group(chat_id, media))
+        sent += list(await bot.send_media_group(chat_id, media, **ex))
     if caption is None:
-        sent.append(await bot.send_message(chat_id, msg, reply_markup=kb))
+        sent.append(await bot.send_message(chat_id, msg, reply_markup=kb, **ex))
     return sent
+
+
+async def post_box_notice(bot, text, photos=None):
+    """Đăng thông báo toàn bot lên box (đúng nội dung khách nhận, kèm ảnh nếu có) -> [(chat_id, message_id)] các tin đã đăng; rỗng nếu không đăng được."""
+    msgs = await box_send(bot, lambda t, ex: bc_send(bot, t, text, photos, None, None, ex))
+    return [(m.chat_id, m.message_id) for m in (msgs or [])]
 
 
 def _retry_secs(e):
@@ -6008,14 +6211,23 @@ async def panel_broadcast(app, it):
             pass
 
 
-async def run_bot_broadcast(bot, chat, mid, text, by_name, photos=None):
-    """Thông báo admin soạn NGAY TRONG BOT (nút 📢 hoặc /broadcast), có thể kèm ảnh."""
+async def run_bot_broadcast(bot, chat, mid, text, by_name, photos=None, to_box=False):
+    """Thông báo admin soạn NGAY TRONG BOT (nút 📢 hoặc /broadcast), có thể kèm ảnh.
+    to_box=True: vừa gửi cho TẤT CẢ khách vừa đăng cùng nội dung lên box."""
     photos = list(photos or [])
 
     async def progress(done, total):
         await edit_or_send(bot, chat, mid, f"📤 <b>Đang gửi...</b> {done}/{total}", None)
 
     bid = bc_new(text, by_name)
+    box_note = ""
+    if to_box:  # đăng lên box ngay (trước khi gửi dài cho khách) để box và khách nhận cùng lúc
+        box_pairs = await post_box_notice(bot, text, photos)
+        if box_pairs:
+            bc_store(bid, box_pairs)  # nhớ mã tin trên box -> "Xóa thông báo" cũng gỡ luôn tin ở box
+            box_note = "\n📢 Box: <b>đã đăng</b>"
+        else:
+            box_note = "\n⚠️ Box: <b>chưa đăng được</b> (chưa cấu hình FEEDBACK_CHAT_ID / NOTIFY_CHAT_ID, hoặc bot chưa có quyền gửi tin)"
     sent, failed, total = await do_broadcast(bot, text, progress, photos, bc_id=bid)
     rows = []
     if has_perm(chat, "bcdel"):  # admin có quyền xóa: hiện luôn nút thu hồi thông báo vừa gửi
@@ -6025,7 +6237,8 @@ async def run_bot_broadcast(bot, chat, mid, text, by_name, photos=None):
         bot, chat, mid,
         f"✅ <b>ĐÃ GỬI THÔNG BÁO</b>\n{LINE}\n👥 Tổng khách: <b>{total}</b>\n"
         + (f"🖼 Kèm ảnh: <b>{len(photos)}</b>\n" if photos else "")
-        + f"📨 Gửi được: <b>{sent}</b>\n⚠️ Lỗi / đã chặn bot: <b>{failed}</b>",
+        + f"📨 Gửi được: <b>{sent}</b>\n⚠️ Lỗi / đã chặn bot: <b>{failed}</b>"
+        + box_note,
         K(rows),
     )
     log_text = text or "(chỉ có ảnh)"
@@ -6045,18 +6258,18 @@ async def run_bot_broadcast(bot, chat, mid, text, by_name, photos=None):
 def bc_confirm(d):
     """Tin điều khiển ở bước xem trước. d = bản nháp {"text", "photos", ...}. Có ảnh thì tin xem trước (ảnh + chữ) nằm ngay phía trên."""
     n = len(bc_targets())
-    kb = K(
-        [
-            [B(f"✅ Gửi cho {n} khách", callback_data="bc:ok")],
-            [B("✏️ Soạn lại", callback_data="bc:go"), B("❌ Hủy", callback_data="adm")],
-        ]
-    )
+    rows = [[B(f"✅ Gửi cho {n} khách", callback_data="bc:ok")]]
+    if NOTIFY_CHAT is not None:  # đã cấu hình box -> cho chọn vừa gửi toàn bot vừa đăng lên box
+        rows.append([B(f"✅📢 Gửi {n} khách + đăng lên box", callback_data="bc:okb")])
+    rows.append([B("✏️ Soạn lại", callback_data="bc:go"), B("❌ Hủy", callback_data="adm")])
+    kb = K(rows)
     if d.get("photos"):
         what = f"<b>{len(d['photos'])}</b> ảnh" + (" + chữ" if d.get("text") else " (không kèm chữ)")
         body = f"⬆️ Phía trên là tin khách sẽ nhận: {what}."
     else:
         body = bc_message(d["text"])
-    return f"📢 <b>XEM TRƯỚC THÔNG BÁO</b>\n{LINE}\n{body}\n{LINE}\nSẽ gửi tới <b>{n}</b> khách. Xác nhận?", kb
+    box = "\n<i>Chọn <b>✅📢</b> để đăng thêm cùng nội dung này lên box.</i>" if NOTIFY_CHAT is not None else ""
+    return f"📢 <b>XEM TRƯỚC THÔNG BÁO</b>\n{LINE}\n{body}\n{LINE}\nSẽ gửi tới <b>{n}</b> khách. Xác nhận?{box}", kb
 
 
 async def bc_del_msgs(bot, d):
@@ -6253,6 +6466,7 @@ async def post_init(app):
         await sync_once(app)
     _loops.append(asyncio.ensure_future(sync_loop(app)))
     _loops.append(asyncio.ensure_future(purchase_recovery_loop(app)))
+    _loops.append(asyncio.ensure_future(gift_box_loop(app)))  # tin gifcode trên box tự cập nhật khi có người nhập
     _loops.append(asyncio.ensure_future(tool_warmup()))  # chuẩn bị sẵn môi trường chạy tool HTML (cài jsdom lần đầu)
     if EXPIRY_REMIND:
         _loops.append(asyncio.ensure_future(expiry_loop(app)))
@@ -6822,9 +7036,10 @@ async def wiz_finish(q, ctx, w, uid):
             return "❌ Mã này đã tồn tại. Bấm ✏️ Đặt mã riêng để đổi mã khác."
         ctx.user_data.pop("wiz", None)
         if w.get("box"):  # admin chọn đăng gifcode lên box (đăng xong mới báo kết quả)
-            posted = await post_box(ctx.bot, gift_box_text(g, await bot_username(ctx.bot)))
+            ok, total = await post_gift_box(ctx.bot, [g["code"]], g, g["max_uses"], await bot_username(ctx.bot))
+            posted = ok == total
             note = (
-                "📢 Đã đăng gifcode lên box."
+                "📢 Đã đăng gifcode lên box (tự cập nhật khi có người nhập)."
                 if posted
                 else "⚠️ Chưa đăng được lên box (chưa cấu hình FEEDBACK_CHAT_ID / NOTIFY_CHAT_ID, hoặc bot chưa có quyền gửi tin). Bạn tự gửi mã cho khách nhé."
             )
@@ -7653,6 +7868,7 @@ async def admin_route(q, ctx, data, uid):
             code = data[7:]
             db.execute("DELETE FROM giftcodes WHERE code=?", (code,))
             db.execute("DELETE FROM giftcode_uses WHERE code=?", (code,))
+            _gift_dirty.add(code)  # mã đã đăng lên box thì sửa lại tin cho khớp
         await show(q, ctx, *gift_list_screen())
         return
     if data.startswith(("adm:gbx:", "adm:gbd:", "adm:gbp:", "adm:gbq:")):  # lô gifcode hàng loạt: xem mã còn lượt / đăng lên box / xóa cả lô
@@ -7667,6 +7883,7 @@ async def admin_route(q, ctx, data, uid):
                 for code in codes:
                     c.execute("DELETE FROM giftcode_uses WHERE code=?", (code,))
                 c.execute("DELETE FROM giftcodes WHERE batch=?", (batch,))
+            _gift_dirty.update(codes)  # lô đã đăng lên box thì sửa lại tin cho khớp
             await show(q, ctx, *gift_list_screen())
             return f"~🗑 Đã xóa lô #{batch} ({len(codes)} mã)"
         rows = db.execute("SELECT * FROM giftcodes WHERE batch=? AND used_count<max_uses ORDER BY created, rowid", (batch,)).fetchall()
@@ -7674,7 +7891,7 @@ async def admin_route(q, ctx, data, uid):
             return "Lô này không còn mã nào còn lượt."
         codes, gft, uses = [r["code"] for r in rows], rows[0], rows[0]["max_uses"]
         if data.startswith(("adm:gbp:", "adm:gbq:")):  # đăng CẢ LÔ (chỉ các mã còn lượt) lên box
-            ok, total = await post_box_many(ctx.bot, gift_batch_msgs(batch, codes, gft, uses, public=True, bot_user=await bot_username(ctx.bot)))
+            ok, total = await post_gift_box(ctx.bot, codes, gft, uses, await bot_username(ctx.bot))  # tin trên box tự cập nhật khi có người nhập
             if ok and ok == total:
                 if data.startswith("adm:gbq:"):  # bấm từ tin vừa tạo lô: bỏ nút đăng để khỏi bấm nhầm đăng lần 2
                     try:
@@ -7748,7 +7965,7 @@ def admin_help(uid):
         out.append("\n".join(t for _, t in extra) + "\n<i>Mở bằng <code>/admin</code> → nút tương ứng.</i>")
     if "broadcast" in perms:
         out.append(
-            "<code>/broadcast Nội dung</code>  gửi thông báo tới TẤT CẢ khách (có xem trước + xác nhận)\n"
+            "<code>/broadcast Nội dung</code>  gửi thông báo tới TẤT CẢ khách (có xem trước + xác nhận; chọn <b>✅📢</b> để vừa gửi toàn bot vừa đăng lên box)\n"
             f"   📸 Muốn kèm ảnh (tối đa {FB_PHOTOS_MAX}): bấm nút <b>Thông Báo Toàn Bot</b> hoặc gõ <code>/broadcast</code> rồi gửi ảnh"
         )
     if is_main(uid):
@@ -7845,7 +8062,7 @@ async def cmd_gifcode(update, ctx):
         gft = {"kind": kind, "amount": value, "game": game, "pkg_code": pkg}
         await send_gift_batch(ctx.bot, update.effective_chat.id, batch, codes, gft, uses, gift_batch_kb(batch, posted=to_box))
         if to_box:
-            ok, total = await post_box_many(ctx.bot, gift_batch_msgs(batch, codes, gft, uses, public=True, bot_user=await bot_username(ctx.bot)))
+            ok, total = await post_gift_box(ctx.bot, codes, gft, uses, await bot_username(ctx.bot))  # tin trên box tự cập nhật khi có người nhập
             await update.message.reply_text(gift_box_note(ok, total))
         return
     g = create_gift(uid, kind, value, game, pkg, uses, code)
@@ -7853,8 +8070,9 @@ async def cmd_gifcode(update, ctx):
         await update.message.reply_text("❌ Mã này đã tồn tại, chọn mã khác.")
         return
     if to_box:
-        posted = await post_box(ctx.bot, gift_box_text(g, await bot_username(ctx.bot)))
-        note = "\n📢 Đã đăng gifcode lên box." if posted else "\n⚠️ Chưa đăng được lên box (chưa cấu hình FEEDBACK_CHAT_ID / NOTIFY_CHAT_ID, hoặc bot chưa có quyền gửi tin)."
+        ok, total = await post_gift_box(ctx.bot, [g["code"]], g, g["max_uses"], await bot_username(ctx.bot))
+        posted = ok == total
+        note = "\n📢 Đã đăng gifcode lên box (tự cập nhật khi có người nhập)." if posted else "\n⚠️ Chưa đăng được lên box (chưa cấu hình FEEDBACK_CHAT_ID / NOTIFY_CHAT_ID, hoặc bot chưa có quyền gửi tin)."
     else:
         note = "\n🔒 Không đăng lên box (thêm <code>box</code> cuối lệnh nếu muốn đăng)."
     await update.message.reply_text(
