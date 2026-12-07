@@ -680,6 +680,7 @@ def parse_duration(s):
 #       dep_pct  = nạp tiền được tặng thêm X% giá trị đơn nạp
 #       key_pct  = giảm X% giá key          |  key_flat = giảm X đồng giá key
 # giftcodes.amount = giá trị (số tiền hoặc %), max_uses = SỐ LƯỢNG được nhập, mỗi khách chỉ nhập 1 lần / mã.
+# Gifcode tạo HÀNG LOẠT (cùng 1 lô / batch): mỗi khách chỉ nhập được 1 mã TRONG LÔ đó (nhập mã thứ 2 -> báo 'quá giới hạn'); lô khác nhập bình thường.
 # 3 loại cuối (GIFT_DEFERRED) không cộng ngay: khách nhập mã -> mã tự áp dụng vào đơn nạp / đơn mua key kế tiếp.
 #   - dep_pct : lượt dùng bị giữ khi tạo đơn nạp; đơn bị hủy / từ chối / quá GIFT_HOLD giây chưa chuyển khoản -> trả lại lượt.
 #   - key_*   : lượt dùng chỉ bị trừ khi mua key thành công.
@@ -702,6 +703,7 @@ GIFT_USAGE = (
     f"<code>/gifcode key lc79 6h [lượt] [MÃ]</code>  tặng 1 key theo GIỜ (1h – {GIFT_HOURS_MAX}h)\n"
     f"<code>/gifcode key lc79 6h 1 x50</code>  tạo HÀNG LOẠT 50 mã (xN, tối đa {GIFT_BULK_MAX}) — mã ngẫu nhiên, thêm <code>box</code> cuối lệnh để đăng cả lô lên box\n"
     "<i>lượt = số lượng được nhập / mã (mặc định 1). Hoặc dùng nút trong /admin → Tạo Gifcode.\n"
+    "Gifcode tạo hàng loạt (xN): mỗi khách chỉ nhập được <b>1 mã / lô</b> — nhập mã thứ 2 của cùng lô sẽ báo quá giới hạn, lô khác nhập bình thường.\n"
     "Thêm <code>box</code> ở CUỐI lệnh để đăng gifcode lên box, vd: <code>/gifcode money 50000 10 box</code>\n"
     "Tin trên box TỰ CẬP NHẬT: mã nào hết lượt thì biến mất khỏi tin; dùng hết cả đợt thì hiện lại toàn bộ mã kèm ghi chú đã dùng hết.</i>"
 )
@@ -721,7 +723,8 @@ def parse_value(kind, s):
 
 
 def gift_lookup(code, uid, c=None):
-    """Gifcode có dùng được cho khách không -> (row, None) hoặc (None, 'invalid' | 'used_up' | 'already')."""
+    """Gifcode có dùng được cho khách không -> (row, None) hoặc (None, 'invalid' | 'used_up' | 'already' | 'batch_limit').
+    batch_limit: mã thuộc 1 lô (tạo hàng loạt xN) mà khách đã nhập 1 mã khác CÙNG LÔ rồi -> mỗi khách chỉ được 1 mã / lô."""
     c = c or db
     code = (code or "").strip().upper()
     g = c.execute("SELECT * FROM giftcodes WHERE code=?", (code,)).fetchone()
@@ -729,6 +732,11 @@ def gift_lookup(code, uid, c=None):
         return None, "invalid"
     if c.execute("SELECT 1 FROM orders WHERE user_id=? AND gift=? AND status='waiting_pay'", (uid, code)).fetchone():
         return g, None  # lượt đang được giữ bởi chính đơn nạp (chờ chuyển khoản) của khách này
+    if g["batch"] and c.execute(
+        "SELECT 1 FROM giftcode_uses u JOIN giftcodes x ON x.code=u.code WHERE x.batch=? AND u.user_id=? AND u.code<>?",
+        (g["batch"], uid, code),
+    ).fetchone():
+        return None, "batch_limit"  # đã nhập 1 mã của lô này (lượt đang giữ cho đơn nạp cũng tính) -> không nhập thêm mã cùng lô
     if g["used_count"] >= g["max_uses"]:
         return None, "used_up"
     if c.execute("SELECT 1 FROM giftcode_uses WHERE code=? AND user_id=?", (code, uid)).fetchone():
@@ -868,7 +876,7 @@ def gift_batch_msgs(batch, codes, gft, uses, public=False, bot_user=None):
         if n == 1:
             lines += [
                 f"Phần thưởng mỗi mã: {gift_reward_text(gft)}",
-                f"🔢 Mỗi mã nhập tối đa: <b>{uses}</b> lượt (mỗi khách 1 lần / mã)",
+                f"🔢 Mỗi mã nhập tối đa: <b>{uses}</b> lượt (mỗi khách chỉ nhập được 1 mã trong lô)",
                 LINE,
             ]
         lines += [f"<code>{c}</code>" for c in part]
@@ -1027,7 +1035,7 @@ def gift_post_text(grp, n, left, bot_user=None):
     live = [c for c in mine if left.get(c, 0) > 0]
     if multi:
         if n == 1:
-            lines += [f"Phần thưởng mỗi mã: {grp['reward']}", f"🔢 Mỗi mã nhập tối đa: <b>{uses}</b> lượt (mỗi khách 1 lần / mã)", LINE]
+            lines += [f"Phần thưởng mỗi mã: {grp['reward']}", f"🔢 Mỗi mã nhập tối đa: <b>{uses}</b> lượt (mỗi khách chỉ nhập được 1 mã trong lô)", LINE]
         if live:
             lines += [f"<code>{c}</code>" for c in live]
             lines += [LINE, "ℹ️ Những code còn lại trong tin nhắn này là code <b>chưa được dùng</b>."]
@@ -3364,6 +3372,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "invalid": "❌ <b>Gifcode không tồn tại.</b> Kiểm tra lại rồi nhập lại.",
             "used_up": "❌ <b>Gifcode này đã hết lượt sử dụng.</b>",
             "already": "❌ <b>Bạn đã dùng gifcode này rồi.</b>",
+            "batch_limit": "⛔ <b>Quá giới hạn nhập gifcode!</b>\nMỗi người chỉ được nhập <b>1 mã</b> trong cùng 1 lô, bạn đã nhập 1 mã của lô này rồi. Gifcode ở lô khác vẫn nhập bình thường.",
             "nostock": "⚠️ <b>Gifcode hợp lệ nhưng gói key này không còn.</b> Vui lòng liên hệ CSKH.",
             "offline": "🔧 <b>Game của gifcode này đang offline / bảo trì.</b> Gifcode chưa bị trừ lượt — bạn nhập lại khi game online nhé.",
         }
@@ -6830,7 +6839,7 @@ def wiz_render(ctx, chat, mid, uid=None):
             body = (
                 f"📦 Tạo <b>{cnt}</b> gifcode ngẫu nhiên (1 lô)\n"
                 f"Phần thưởng mỗi mã: {gift_reward_text(gft)}\n"
-                f"🔢 Mỗi mã nhập tối đa: <b>{w.get('uses', 1)}</b> lượt (mỗi khách 1 lần / mã)\n\n"
+                f"🔢 Mỗi mã nhập tối đa: <b>{w.get('uses', 1)}</b> lượt (mỗi khách chỉ nhập được 1 mã trong lô)\n\n"
                 f"<i>Tạo xong bot gửi danh sách mã, kèm nút 📢 Đăng cả lô lên box nếu bạn muốn.</i>"
             )
             rows = [[B(f"✅ Tạo {cnt} gifcode", callback_data="aw:ok")]]
@@ -7025,7 +7034,7 @@ async def wiz_finish(q, ctx, w, uid):
                 q, ctx,
                 f"🎁 <b>ĐÃ TẠO {len(codes)} GIFCODE</b> · lô <code>#{batch}</code>\n{LINE}\n"
                 f"Phần thưởng mỗi mã: {gift_reward_text(gft)}\n"
-                f"🔢 Mỗi mã nhập tối đa: <b>{w['uses']}</b> lượt\n\n"
+                f"🔢 Mỗi mã nhập tối đa: <b>{w['uses']}</b> lượt (mỗi khách chỉ nhập được 1 mã trong lô)\n\n"
                 f"<i>Danh sách mã gửi ngay bên dưới — bấm 📢 Đăng cả lô lên box ở cuối danh sách nếu muốn đăng.</i>",
                 None,  # nút nằm ở tin cuối của danh sách (sát dưới cùng, đỡ phải cuộn lên)
             )
