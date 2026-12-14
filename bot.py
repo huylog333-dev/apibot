@@ -155,6 +155,12 @@ BANK_NAME = BANK_CODE = BANK_ACCOUNT = BANK_OWNER = ""
 MIN_DEPOSIT, MAX_DEPOSIT, USE_DYNAMIC_QR = 10000, 50000000, False
 FEEDBACK_CHAT = FEEDBACK_THREAD_ID = None
 FEEDBACK_MASK_NAME = False
+# Game hiện ở bước "Gửi feedback". Key giờ dùng chung cho mọi game (trừ Auto cược) nên danh mục key chỉ còn 2 mục,
+# còn feedback vẫn phải chọn ĐÚNG game (BetVip, LC79...). Sửa bằng biến FEEDBACK_GAMES trong config.env:
+#   FEEDBACK_GAMES=BetVip|https://link-betvip,LC79|https://link-lc79,Sun.Win,Hit Club     (phần |link là tuỳ chọn)
+FB_GAMES_DEFAULT = "BetVip,LC79,Sun.Win,Hit Club,789Club"
+FB_GAMES_RAW = os.getenv("FEEDBACK_GAMES", FB_GAMES_DEFAULT)
+FB_GAMES = {}  # code -> {"name", "link"}; apply_cfg() điền
 NOTIFY_CHAT = NOTIFY_THREAD_ID = None
 
 
@@ -162,7 +168,7 @@ def apply_cfg(remote=None):
     """Gộp config.env (mặc định) + cấu hình panel sunviw (ưu tiên nếu có, ô trống = dùng config.env) -> biến toàn cục."""
     global BOT_NAME, ADMIN_IDS, MAIN_ADMIN, CSKH_USERNAME, CSKH_ID, BANK_NAME, BANK_CODE, BANK_ACCOUNT, BANK_OWNER
     global MIN_DEPOSIT, MAX_DEPOSIT, USE_DYNAMIC_QR, FEEDBACK_CHAT, FEEDBACK_THREAD_ID, FEEDBACK_MASK_NAME
-    global NOTIFY_CHAT, NOTIFY_THREAD_ID
+    global NOTIFY_CHAT, NOTIFY_THREAD_ID, FB_GAMES
     r = remote if isinstance(remote, dict) else {}
 
     def pick(k):
@@ -201,8 +207,22 @@ def apply_cfg(remote=None):
         NOTIFY_CHAT, NOTIFY_THREAD_ID = nc, (_ints(str(pick("notify_thread"))) or [None])[0]
     else:
         NOTIFY_CHAT, NOTIFY_THREAD_ID = FEEDBACK_CHAT, FEEDBACK_THREAD_ID
+    raw = r.get("feedback_games")
+    FB_GAMES = parse_fb_games(raw if isinstance(raw, str) and raw.strip() else FB_GAMES_RAW)
     if "build_prompts" in globals():
         build_prompts()
+
+
+def parse_fb_games(raw):
+    """'BetVip|https://x,LC79' -> {'betvip': {'name': 'BetVip', 'link': 'https://x'}, 'lc79': {...}}."""
+    out = {}
+    for part in re.split(r"[,;\n]+", raw or ""):
+        name, _, link = part.strip().partition("|")
+        name, link = name.strip()[:30], link.strip()
+        code = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:20]
+        if name and code and code not in out:
+            out[code] = {"name": name, "link": link if re.fullmatch(r"https?://\S{4,300}", link) else ""}
+    return out
 
 
 apply_cfg()
@@ -553,6 +573,31 @@ def games_all():
 def game_link(code):
     r = db.execute("SELECT link FROM games WHERE code=?", (code,)).fetchone()
     return (r["link"] or "").strip() if r else ""
+
+
+def fb_game_info(code):
+    """(tên, link) của game trong feedback: ưu tiên danh sách FEEDBACK_GAMES, không có thì theo danh mục key (feedback cũ)."""
+    if not code:
+        return None, ""
+    g = FB_GAMES.get(code)
+    if g:
+        return g["name"], g["link"] or game_link(code)
+    r = db.execute("SELECT name FROM games WHERE code=?", (code,)).fetchone()
+    return (r["name"] if r else None), game_link(code)
+
+
+def is_auto_game(g):
+    """Mục key 'Auto cược' (mã hoặc tên có chữ auto); mục còn lại là key dùng chung mọi game."""
+    name = re.sub(r"\(.*?\)|\btrừ\b.*", "", str(g["name"]).lower())  # "Mọi game (trừ Auto cược)" KHÔNG phải mục Auto cược
+    return "auto" in f"{g['code']} {name}".lower()
+
+
+def buy_label(g, games):
+    """Nhãn nút mua: 'Mua Key' / 'Mua Key Auto Cược'. Nếu có >1 mục cùng loại thì ghi thêm tên để khỏi nhầm."""
+    auto = is_auto_game(g)
+    same = [x for x in games if is_auto_game(x) == auto]
+    base = "Mua Key Auto Cược" if auto else "Mua Key"
+    return base if len(same) == 1 else f"{base} · {g['name']}"
 
 
 # ============================== ƯU ĐÃI ==============================
@@ -1197,8 +1242,6 @@ def gift_box_text(g, bot_user=None):
 
 
 def home_screen(u):
-    g = db.execute("SELECT COUNT(*) n, SUM(CASE WHEN sell=1 AND online=1 THEN 1 ELSE 0 END) o FROM games WHERE api=1 AND sell=1").fetchone()
-    g_on = len(games_online())  # mất liên lạc sunviw -> 0 game online
     keys = db.execute("SELECT COUNT(*) FROM logs WHERE user_id=? AND kind='key'", (u["id"],)).fetchone()[0]
     if u["balance"] <= 0 and keys == 0:
         note = "⚠️ <i>Bạn chưa có số dư. Nạp tiền để bắt đầu mua key.</i>"
@@ -1219,7 +1262,6 @@ def home_screen(u):
         f"💲 Số dư: <b>{money(u['balance'])}</b>\n"
         f"📥 Tổng nạp: <b>{money(u['total_deposit'])}</b>\n"
         f"🔑 Key đã mua: <b>{keys}</b>\n"
-        f"🎮 Game online: <b>{g_on}/{g['n'] or 0}</b>\n"
         f"{LINE}\n"
         f"{note}"
     )
@@ -1287,10 +1329,10 @@ def buy_screen(u):
         f"🛒 <b>MUA KEY</b>\n{LINE}\n"
         f"💲 Số dư: <b>{money(u['balance'])}</b>\n\n"
         f"{promo_txt}"
-        f"🟢 Danh sách game đang online:\n\nChọn game bạn muốn mua key 👇"
+        f"Chọn loại key bạn muốn mua 👇"
     )
-    btns = [B(f"🟢 {g['name']}", callback_data=f"g:{g['code']}") for g in games]
-    rows = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    ordered = sorted(games, key=is_auto_game)  # key dùng chung mọi game lên trước, Auto cược sau
+    rows = [[B(("🤖 " if is_auto_game(g) else "🛒 ") + buy_label(g, games), callback_data=f"g:{g['code']}")] for g in ordered]
     rows.append([B("🏠 Trang chủ", callback_data="home")])
     return text, K(rows)
 
@@ -1305,7 +1347,8 @@ def game_screen(game):
         tag = f" 🔥{promo_tag(promo)}" if promo else ""
         rows.append([B(f"⏱ {pkg_label(p['code'])} · {money(price)}{tag}", callback_data=f"p:{p['id']}")])
     body = "\n".join(lines) if lines else "<i>Game này chưa có gói nào.</i>"
-    text = f"🎮 <b>{esc(game['name'])}</b>  🟢 Online\n{LINE}\n{body}\n\nChọn gói bạn muốn mua 👇"
+    title = buy_label(game, games_online() or [game]).upper()
+    text = f"{'🤖' if is_auto_game(game) else '🛒'} <b>{esc(title)}</b>\n🎮 <i>{esc(game['name'])}</i>\n{LINE}\n{body}\n\nChọn gói bạn muốn mua 👇"
     rows.append([B("⬅️ Quay lại", callback_data="buy"), B("🏠 Trang chủ", callback_data="home")])
     return text, K(rows)
 
@@ -2480,9 +2523,9 @@ def prompt_of(st):
         t = t.replace(LINE + "\n", LINE + f"\n🧰 Tool Free: <b>{esc(st['tool'])}</b>\n", 1)
         t = t.replace("ảnh key dùng được + “Key ngon, hỗ trợ nhiệt tình!”", "ảnh kết quả tool + “Tool dùng ổn, cảm ơn shop!”")
     if st["type"] in ("fb_photo", "fb_text") and st.get("game"):
-        gm = db.execute("SELECT name FROM games WHERE code=?", (st["game"],)).fetchone()
-        if gm:
-            t = t.replace(LINE + "\n", LINE + f"\n🎮 Game: <b>{esc(gm['name'])}</b>\n", 1)
+        gname, _ = fb_game_info(st["game"])
+        if gname:
+            t = t.replace(LINE + "\n", LINE + f"\n🎮 Game: <b>{esc(gname)}</b>\n", 1)
     if st["type"] in ("cm_add", "cm_sub") and st.get("target"):  # admin chính đang nhập số tiền cộng / trừ cho 1 khách
         tu = reload_user(st["target"])
         if tu:
@@ -2518,14 +2561,17 @@ async def start_prompt(q, ctx, kind, back=None, **extra):
 
 
 def fb_game_screen():
-    """Bước chọn game khi gửi feedback (game đang bán; kể cả game đang OFF — khách vẫn góp ý được) + mục Tool Free."""
-    games = db.execute("SELECT * FROM games WHERE api=1 AND sell=1 ORDER BY sort, code").fetchall()
+    """Bước chọn game khi gửi feedback: danh sách game thật (FEEDBACK_GAMES: BetVip, LC79...) + mục Tool Free.
+    Chưa cấu hình danh sách game thì dùng danh mục key (như bản cũ)."""
+    games = [(code, g["name"]) for code, g in FB_GAMES.items()]
+    if not games:
+        games = [(g["code"], g["name"]) for g in db.execute("SELECT * FROM games WHERE api=1 AND sell=1 ORDER BY sort, code").fetchall()]
     tail = [[B("🧰 Feedback Tool Free", callback_data="fbt")]] if tools_count() else []
     tail.append([B("🏠 Trang chủ", callback_data="home")])
     if not games:
         note = "👇 Bạn vẫn gửi được feedback <b>Tool Free</b>." if tools_count() else "🔧 Hệ thống đang bảo trì, bạn quay lại gửi feedback sau nhé!"
         return f"💬 <b>GỬI FEEDBACK</b>\n{LINE}\n{note}", K(tail)
-    btns = [B(g["name"], callback_data=f"fbg:{g['code']}") for g in games]
+    btns = [B(name, callback_data=f"fbg:{code}") for code, name in games]
     rows = [btns[i : i + 2] for i in range(0, len(btns), 2)] + tail
     return f"💬 <b>GỬI FEEDBACK</b>\n{LINE}\n🎮 Bạn muốn feedback cho <b>game nào</b>? 👇", K(rows)
 
@@ -2622,7 +2668,9 @@ def _key_items(rows, st=None):
 def key_view(uid):
     """Key còn hạn của khách (đọc cache, chưa có thì ước tính cục bộ) — dùng cho trang chủ."""
     c = _mykeys.get(uid)
-    return c["items"] if c else _key_items(_key_rows(uid))
+    items = c["items"] if c else _key_items(_key_rows(uid))
+    now = int(time.time())  # cache có thể cũ: key đã biết hạn mà quá hạn rồi thì bỏ luôn -> nút "Game Đã Mua Key" tự ẩn
+    return [it for it in items if not (it["act"] is True and it["exp"] and it["exp"] <= now)]
 
 
 async def refresh_keys(uid, force=False, timeout=6):
@@ -3130,11 +3178,12 @@ async def route(q, ctx, data):
         await start_prompt(q, ctx, "sg_text")
         return
     if data.startswith("fbg:"):
-        game = db.execute("SELECT code FROM games WHERE code=? AND api=1 AND sell=1", (data[4:],)).fetchone()
-        if not game:
+        code = data[4:]
+        ok = code in FB_GAMES if FB_GAMES else bool(db.execute("SELECT 1 FROM games WHERE code=? AND api=1 AND sell=1", (code,)).fetchone())
+        if not ok:
             await show(q, ctx, *fb_game_screen())
             return "Game này không còn trong danh sách."
-        await start_prompt(q, ctx, "fb_photo", game=game["code"])
+        await start_prompt(q, ctx, "fb_photo", game=code)
         return
     if data == "hist" or data.startswith("hist:"):  # hist:<số ngày>:<trang>
         p = data.split(":")
@@ -5637,10 +5686,10 @@ async def fb_preview(ctx, user, chat, prompt_mid, photos, text, game=None, tool=
             "INSERT INTO feedback(user_id,text,at,photo_id,photos,status,game,tool) VALUES(?,?,?,?,?,?,?,?)",
             (user["id"], text, int(time.time()), photos[0]["id"], json.dumps([p["id"] for p in photos]), "draft", game, tool),
         ).lastrowid
-    gm = db.execute("SELECT name FROM games WHERE code=?", (game,)).fetchone() if game else None
+    gname, _ = fb_game_info(game)
     cap = (
         f"📝 <b>XÁC NHẬN FEEDBACK</b>\n{LINE}\n"
-        + (f"🎮 Game: <b>{esc(gm['name'])}</b>\n" if gm else "")
+        + (f"🎮 Game: <b>{esc(gname)}</b>\n" if gname else "")
         + (f"🧰 Tool Free: <b>{esc(tool)}</b>\n" if tool else "")
         + (f"🖼 Số ảnh: <b>{len(photos)}</b>\n" if len(photos) > 1 else "")
         + f"{esc(text)}\n{LINE}\n"
@@ -5838,8 +5887,8 @@ def claim_feedback(fid):
 def fb_card(fb):
     u = reload_user(fb["user_id"])
     uname = f" (@{esc(u['username'])})" if u and u["username"] else ""
-    gm = db.execute("SELECT name FROM games WHERE code=?", (fb["game"],)).fetchone() if fb["game"] else None
-    game_txt = f"🎮 Game: <b>{esc(gm['name'])}</b>\n" if gm else ""
+    gname, _ = fb_game_info(fb["game"])
+    game_txt = f"🎮 Game: <b>{esc(gname)}</b>\n" if gname else ""
     if fb["tool"]:
         game_txt = f"🧰 Tool Free: <b>{esc(fb['tool'])}</b>\n"
     return (
@@ -5899,10 +5948,9 @@ def fb_footer(bot_user, fb):
             lines.append(f"🤖 Dùng tool free tại @{esc(bot_user)}")
     elif bot_user:
         lines.append(f"🛒 Mua key tại @{esc(bot_user)}")
-    link = game_link(fb["game"]) if fb["game"] else ""
+    gname, link = fb_game_info(fb["game"])
     if link:
-        gm = db.execute("SELECT name FROM games WHERE code=?", (fb["game"],)).fetchone()
-        label = f"Link game {esc(gm['name'])}" if gm else "Link game"
+        label = f"Link game {esc(gname)}" if gname else "Link game"
         lines.append(f"🎮 {label}:\n{esc(link)}")
     return ("\n" + LINE + "\n" + "\n".join(lines)) if lines else ""
 
