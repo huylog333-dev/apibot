@@ -367,6 +367,14 @@ _ensure_cols(
         "offt": "TEXT",  # tên các bàn đang OFF server (chỉ admin xem)
     },
 )
+# Game THẬT trong tool (Sun · Hit · LC79 · BetVip · Max789...) lấy từ catalog của sunviw_api.py (khóa "tools"): is_off = bất kỳ bàn nào OFF server.
+# Feedback và "Game Đã Mua Key" đều theo bảng này (không còn danh sách FEEDBACK_GAMES gõ tay).
+db.execute(
+    "CREATE TABLE IF NOT EXISTS tool_games("
+    "code TEXT PRIMARY KEY, name TEXT NOT NULL, link TEXT, is_off INTEGER NOT NULL DEFAULT 0, offt TEXT, sort INTEGER NOT NULL DEFAULT 0, "
+    "shared INTEGER NOT NULL DEFAULT 1)"
+)
+_ensure_cols("tool_games", {"shared": "INTEGER NOT NULL DEFAULT 1"})  # shared = 1: game đang DÙNG KEY CHUNG (key ALL-…) · 0: dùng key riêng của game (vd LC79-…)
 _ensure_cols("share_tools", {"kind": "TEXT NOT NULL DEFAULT 'file'", "html": "TEXT", "schema": "TEXT"})  # kind 'html' = tool chạy trong bot (html = mã nguồn, schema = ô nhập / nút bot đọc được)
 _ensure_cols("share_tools", {"boxed": "INTEGER NOT NULL DEFAULT 0"})  # thời điểm đã thông báo tool lên box (0 = chưa) — chống đăng trùng
 _ensure_cols("feedback", {"game": "TEXT"})  # game khách chọn khi gửi feedback
@@ -575,10 +583,27 @@ def game_link(code):
     return (r["link"] or "").strip() if r else ""
 
 
+def tool_games_all():
+    """Game thật trong tool, theo đúng thứ tự file API (kèm cờ is_off). Rỗng = file API bản cũ chưa có danh sách -> dùng cách cũ."""
+    return db.execute("SELECT * FROM tool_games ORDER BY sort, code").fetchall()
+
+
+def tool_game(code):
+    return db.execute("SELECT * FROM tool_games WHERE code=?", (code or "",)).fetchone()
+
+
+def tool_link(t):
+    """Link game: panel sunviw (Game trong bot); chưa đặt thì dùng link cũ trong FEEDBACK_GAMES nếu trùng mã."""
+    return (t["link"] or "").strip() or (FB_GAMES.get(t["code"]) or {}).get("link", "")
+
+
 def fb_game_info(code):
-    """(tên, link) của game trong feedback: ưu tiên danh sách FEEDBACK_GAMES, không có thì theo danh mục key (feedback cũ)."""
+    """(tên, link) của game trong feedback: theo danh sách game của file API; không có (feedback cũ) thì FEEDBACK_GAMES, rồi danh mục key."""
     if not code:
         return None, ""
+    t = tool_game(code)
+    if t:
+        return t["name"], tool_link(t)
     g = FB_GAMES.get(code)
     if g:
         return g["name"], g["link"] or game_link(code)
@@ -1271,7 +1296,7 @@ def home_screen(u):
         [B("💬 Feedback", callback_data="fb"), B("📜 Lịch Sử Số Dư", callback_data="hist")],
     ]
     rst_btn = B("🔄 Reset Thiết Bị", callback_data="rst")  # khách dán key -> bot check key trong server -> xác nhận reset thiết bị
-    if key_view(u["id"]):  # 0/6 game còn key (chưa mua / hết hạn hết) -> nút tự ẩn
+    if mk_entries(u["id"]):  # 0/6 game còn key (chưa mua / hết hạn hết) -> nút tự ẩn
         rows.append([B("🔑 Game Đã Mua Key", callback_data="mk"), rst_btn])
     else:
         rows.append([rst_btn])
@@ -2563,8 +2588,12 @@ async def start_prompt(q, ctx, kind, back=None, **extra):
 def fb_game_screen():
     """Bước chọn game khi gửi feedback: danh sách game thật (FEEDBACK_GAMES: BetVip, LC79...) + mục Tool Free.
     Chưa cấu hình danh sách game thì dùng danh mục key (như bản cũ)."""
-    games = [(code, g["name"]) for code, g in FB_GAMES.items()]
-    if not games:
+    tools = tool_games_all()
+    if tools:  # theo danh sách game trong file API; game đang OFF server (bất kỳ bàn nào) thì bỏ khỏi feedback
+        games = [(t["code"], t["name"]) for t in tools if not t["is_off"]]
+    else:
+        games = [(code, g["name"]) for code, g in FB_GAMES.items()]
+    if not games and not tools:
         games = [(g["code"], g["name"]) for g in db.execute("SELECT * FROM games WHERE api=1 AND sell=1 ORDER BY sort, code").fetchall()]
     tail = [[B("🧰 Feedback Tool Free", callback_data="fbt")]] if tools_count() else []
     tail.append([B("🏠 Trang chủ", callback_data="home")])
@@ -2634,8 +2663,9 @@ def fmt_left(sec):
 
 def _key_rows(uid):
     return db.execute(
-        "SELECT p.* FROM purchases p JOIN games g ON g.code=p.game AND g.api=1 "
-        "WHERE p.user_id=? AND p.status='done' AND p.key_text IS NOT NULL AND p.key_text<>'' "
+        "SELECT p.* FROM purchases p "
+        "WHERE (p.game IN (SELECT code FROM games WHERE api=1) OR p.game IN (SELECT code FROM tool_games)) "
+        "AND p.user_id=? AND p.status='done' AND p.key_text IS NOT NULL AND p.key_text<>'' "
         "ORDER BY p.id DESC LIMIT 300",
         (uid,),
     ).fetchall()
@@ -2694,16 +2724,54 @@ async def refresh_keys(uid, force=False, timeout=6):
     return items
 
 
+def mk_entries(uid):
+    """Các mục ở 'Game Đã Mua Key'. Key dùng chung (mọi game trừ Auto cược) còn hạn -> mở ra TỪNG GAME THẬT trong file API
+    (Sun · Hit · LC79 · BetVip · Max789...); key Auto cược là 1 mục riêng. Hết key còn hạn -> không có mục nào (nút tự ẩn).
+    Mỗi mục: code, name, off (đang bảo trì -> hiện nhưng KHÔNG cho xem link), link, items (key còn hạn dùng được game đó)."""
+    items = key_view(uid)
+    if not items:
+        return []
+    tools = tool_games_all()
+    tcodes = {t["code"] for t in tools}
+    ents = {}
+
+    def add(code, name, off, link, its, rank):
+        e = ents.setdefault(code, {"code": code, "name": name, "off": off, "link": link, "items": [], "rank": rank})
+        e["items"] += [x for x in its if x not in e["items"]]
+
+    for gcode in dict.fromkeys(it["game"] for it in items):
+        its = [it for it in items if it["game"] == gcode]
+        g = db.execute("SELECT * FROM games WHERE code=?", (gcode,)).fetchone()
+        if gcode in tcodes:  # key riêng của 1 game (bán theo từng game)
+            t = tool_game(gcode)
+            add(gcode, t["name"], bool(t["is_off"]), tool_link(t), its, [i for i, x in enumerate(tools) if x["code"] == gcode][0])
+        elif tools and not (g and is_auto_game(g)):  # key dùng chung -> hiện từng game thật
+            for i, t in enumerate(tools):
+                if t["shared"]:  # game đã bỏ tích "dùng key chung" thì key ALL-… không mở game đó (phải mua key riêng của game)
+                    add(t["code"], t["name"], bool(t["is_off"]), tool_link(t), its, i)
+        else:  # key Auto cược (hoặc file API bản cũ chưa có danh sách game): 1 mục theo danh mục key
+            name = g["name"] if g else gcode
+            off = bool(g and (g["offt"] or "").strip())
+            link = game_link(gcode) or next((it["link"] for it in its if it["link"]), "")
+            add(gcode, name, off, link, its, 100 + (g["sort"] if g else 0))
+    return sorted(ents.values(), key=lambda e: e["rank"])
+
+
 def mk_games_screen(uid):
-    by = {}
-    for it in key_view(uid):
-        by.setdefault(it["game"], []).append(it)
-    games = [g for g in games_all() if g["code"] in by]
-    if not games:
+    ents = mk_entries(uid)
+    if not ents:
         return None
-    lines = "\n".join(f"🎮 <b>{esc(g['name'])}</b> — {len(by[g['code']])} key còn hạn" for g in games)
+    lines = "\n".join(
+        f"🔧 <b>{esc(e['name'])}</b> — <i>đang bảo trì</i>" if e["off"] else f"🎮 <b>{esc(e['name'])}</b> — {len(e['items'])} key còn hạn"
+        for e in ents
+    )
     text = f"🔑 <b>GAME ĐÃ MUA KEY</b>\n{LINE}\n{lines}\n{LINE}\nChọn game để xem key, link và hạn sử dụng 👇"
-    btns = [B(f"🎮 {g['name']}", callback_data=f"mk:{g['code']}") for g in games]
+    if any(e["off"] for e in ents):
+        text += "\n<i>🔧 Game đang bảo trì tạm thời chưa xem được link, mở lại sẽ hiện như bình thường.</i>"
+    btns = [
+        B(f"🔧 {e['name']} · Bảo trì", callback_data=f"mkoff:{e['code']}") if e["off"] else B(f"🎮 {e['name']}", callback_data=f"mk:{e['code']}")
+        for e in ents
+    ]
     rows = [btns[i : i + 2] for i in range(0, len(btns), 2)]
     rows.append([B("🏠 Trang chủ", callback_data="home")])
     return text, K(rows)
@@ -2718,16 +2786,16 @@ def _expiry_line(it):
 
 
 def mk_game_screen(uid, code, with_link=True):
-    its = sorted((it for it in key_view(uid) if it["game"] == code), key=lambda x: -x["left"])
-    if not its:
+    e = next((x for x in mk_entries(uid) if x["code"] == code), None)
+    if not e or e["off"]:  # không có key còn hạn cho game này / game đang bảo trì (không cho xem link)
         return None
-    g = db.execute("SELECT name FROM games WHERE code=?", (code,)).fetchone()
-    link = game_link(code) or next((it["link"] for it in its if it["link"]), "")  # link hiện tại ở panel, không có thì link lúc mua
+    its = sorted(e["items"], key=lambda x: -x["left"])
+    link = e["link"]  # link game đang đặt ở panel (Game trong bot)
     blocks = [
         f"🔑 Key:\n<code>{esc(it['key'])}</code>\n⏱ Gói: <b>{pkg_label(it['pkg'])}</b>\n{_expiry_line(it)}" for it in its[:5]
     ]
     more = f"\n<i>… và {len(its) - 5} key khác</i>" if len(its) > 5 else ""
-    text = f"🎮 <b>{esc(g['name'] if g else code)}</b>\n{LINE}\n" + f"\n{LINE}\n".join(blocks) + more + f"\n{LINE}\n"
+    text = f"🎮 <b>{esc(e['name'])}</b>\n{LINE}\n" + f"\n{LINE}\n".join(blocks) + more + f"\n{LINE}\n"
     if link:
         text += f"🔗 Link game:\n{esc(link)}\n"
     text += "<i>👆 Chạm vào key để sao chép.</i>"
@@ -2966,10 +3034,18 @@ async def route(q, ctx, data):
         return ("~✅ Đã duyệt" if approve else "~❌ Đã từ chối") + f" đơn #{oid} · {money(o['amount'])}"
 
     # ---------- Game đã mua key ----------
-    if data == "mk" or data.startswith("mk:"):
+    if data == "mk" or data.startswith("mk:") or data.startswith("mkoff:"):
         await refresh_keys(uid, force=True)  # hỏi sunviw hạn key mới nhất
+        if data.startswith("mkoff:"):  # game đang bảo trì: không cho xem link
+            e = next((x for x in mk_entries(uid) if x["code"] == data[6:]), None)
+            s = mk_games_screen(uid)
+            await show(q, ctx, *(s or home_screen(user)))
+            if not e:
+                return "Key game này đã hết hạn hoặc không còn."
+            return f"🔧 {e['name']} đang bảo trì nên chưa xem được link game. Bạn quay lại sau nhé!"
         if data != "mk":
             code = data[3:]
+            e = next((x for x in mk_entries(uid) if x["code"] == code), None)
             s = mk_game_screen(uid, code)
             if s:
                 try:
@@ -2977,7 +3053,7 @@ async def route(q, ctx, data):
                 except BadRequest:  # link game bị Telegram từ chối làm nút -> hiện lại không nút link
                     await show(q, ctx, *mk_game_screen(uid, code, with_link=False))
                 return
-            msg = "Key game này đã hết hạn hoặc không còn."
+            msg = f"🔧 {e['name']} vừa chuyển sang bảo trì nên chưa xem được link game." if e else "Key game này đã hết hạn hoặc không còn."
         else:
             msg = "Bạn chưa có key nào còn hạn."
         s = mk_games_screen(uid)
@@ -3179,10 +3255,16 @@ async def route(q, ctx, data):
         return
     if data.startswith("fbg:"):
         code = data[4:]
-        ok = code in FB_GAMES if FB_GAMES else bool(db.execute("SELECT 1 FROM games WHERE code=? AND api=1 AND sell=1", (code,)).fetchone())
+        if tool_games_all():
+            t = tool_game(code)
+            ok = bool(t and not t["is_off"])
+            why = f"🔧 {t['name']} đang bảo trì, tạm thời chưa nhận feedback." if t else "Game này không còn trong danh sách."
+        else:
+            ok = code in FB_GAMES if FB_GAMES else bool(db.execute("SELECT 1 FROM games WHERE code=? AND api=1 AND sell=1", (code,)).fetchone())
+            why = "Game này không còn trong danh sách."
         if not ok:
             await show(q, ctx, *fb_game_screen())
-            return "Game này không còn trong danh sách."
+            return why
         await start_prompt(q, ctx, "fb_photo", game=code)
         return
     if data == "hist" or data.startswith("hist:"):  # hist:<số ngày>:<trang>
@@ -6057,6 +6139,28 @@ def apply_catalog(r):
         else:
             c.execute("UPDATE games SET api=0, online=0 WHERE api=1")
         c.execute("UPDATE games SET online=0 WHERE api=0")
+    tools = r.get("tools")
+    if isinstance(tools, list):  # file API mới: danh sách game thật + trạng thái OFF (bản cũ không có khóa này -> giữ cách cũ)
+        with tx() as c:
+            tcodes = []
+            for i, t in enumerate(tools):
+                code = str(t.get("code") or "").lower()
+                if not re.fullmatch(r"[a-z0-9_]{1,20}", code) or code in tcodes:
+                    continue
+                tcodes.append(code)
+                link = str(t.get("link") or "").strip()
+                c.execute(
+                    "INSERT INTO tool_games(code,name,link,is_off,offt,sort,shared) VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(code) DO UPDATE SET name=excluded.name, link=excluded.link, is_off=excluded.is_off, "
+                    "offt=excluded.offt, sort=excluded.sort, shared=excluded.shared",
+                    (code, str(t.get("name") or code)[:30], link if re.fullmatch(r"https?://\S{4,300}", link) else "",
+                     1 if t.get("off") else 0, ", ".join(str(x) for x in (t.get("off_tables") or []))[:200], i + 1,
+                     0 if t.get("shared") is False else 1),
+                )
+            if tcodes:
+                c.execute(f"DELETE FROM tool_games WHERE code NOT IN ({','.join('?' * len(tcodes))})", tcodes)
+            else:
+                c.execute("DELETE FROM tool_games")
 
 
 def apply_admins(a):
